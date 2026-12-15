@@ -1,0 +1,47 @@
+{
+  "user": "researcher",
+  "nas_root": "/mnt/nas",
+  "ssh_options": {
+    "BatchMode": "yes",
+    "ConnectTimeout": "8",
+    "ServerAliveInterval": "30",
+    "ControlMaster": "auto",
+    "ControlPersist": "300",
+    "ControlPath": "/tmp/rgo-%C"
+  },
+  "idle_policy": {
+    "max_mem_used_mib": 500,
+    "max_gpu_util_pct": 10,
+    "require_no_compute_apps": true,
+    "lease_ttl_sec": 300
+  },
+  "scratch_policy": {
+    "min_free_gb": 50,
+    "min_free_pct": 15,
+    "cache_ttl_hours": 72
+  },
+  "servers": [
+    {
+      "name": "gpu-ctrl",
+      "ssh_host": "researcher@192.0.2.10",
+      "ssh_port": 22,
+      "nas_root": "/mnt/nas",
+      "scratch_dir": "/tmp/rgo_scratch",
+      "conda_init": "/home/researcher/miniconda3/etc/profile.d/conda.sh",
+      "default_env": "base",
+      "priority": 2,
+      "tags": ["codex", "nas"]
+    },
+    {
+      "name": "gpu-worker-a100",
+      "ssh_host": "researcher@192.0.2.11",
+      "ssh_port": 22,
+      "nas_root": "/data/nas",
+      "scratch_dir": "/scratch/rgo",
+      "conda_init": "/data/miniconda3/etc/profile.d/conda.sh",
+      "default_env": "base",
+      "priority": 4,
+      "tags": ["a100", "fast", "nas"]
+    }
+  ]
+}

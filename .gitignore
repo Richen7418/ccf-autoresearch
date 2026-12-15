@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+._*
+.env
+*.log
+.autoresearch/
+cluster.json

@@ -1,0 +1,159 @@
+# ccf-autoresearch
+
+**CCF-A 顶会级自主科研迭代 Skill（CV / Multimodal / ML Algorithms）**  
+*An event-driven, zero-token-wait autonomous research skill for Codex CLI targeting CCF-A venues (CVPR, ICCV, ECCV, NeurIPS, ICML, ICLR, AAAI, TPAMI, ACM MM).*
+
+---
+
+## 为什么需要它？ / Why `ccf-autoresearch`?
+
+传统在单个 Codex 对话里靠“定时发消息”做自主科研，很容易在跑多小时 GPU 实验时出现 **中断停滞、上下文腐烂（Context Rot）、空烧 Token、只刷 Trick 缺乏跨领域启发、盲目截断 Epoch 错过顿悟（Grokking）** 等问题。
+
+`ccf-autoresearch` 用 **外层零 Token 事件守护进程 + NAS 状态机 + 独立 Critic / Planning / Builder 隔离回合** 彻底重构了自治科研闭环：
+
+- **100% NAS 持久化（零本地落盘）**：代码仓、方案树、文献卡片、评审日志、实验输出全部落盘在共享 NAS，本机不留任何项目文件。
+- **前置任务书校验与引导补全（`validate-mission`）**：落盘前先做离线合规体检（🔴 红灯阻断 / 🟡 黄灯建议 + 短 Epoch 提醒）并引导补全，确认后再做 NAS 实机预检并原子落盘；守护进程启动时强制二次复验。
+- **代码级 Stage-A → Stage-B 硬门禁（反假阴性保护）**：
+  - 只有通过小规模验证（主指标提升、目标错误切片显著改善，或验证过的多尺度 Scaling-Slope 证据）+ 独立 Critic 批准 + 评测文件 SHA256 防作弊校验后，才允许自动发起大规模 / 多 Seed 的 Stage-B 实验。
+  - **不人为截断 Epoch**：通过缩小问题宽度做 Stage-A，并监测常规延迟提升与静默预顿悟（Silent Pre-Grokking）信号，优先 `EXTEND` 而非误杀。
+  - **Tier-1 原生超参校准 vs. 禁止无原则堆 Trick**，支持协同机制对 `(A+B)`、Pre-Kill Fidelity 保真门禁、Per-Slice Champions 跨分支综合、Serendipity 意外发现保护（`REFRAME`）。
+- **懒加载潜力方法保留池（Lazy Reserve Pool）**：局部切片亮眼、样本/Seed 不足或均值正向的非主线方向以 `PARK` 入池（Top-5 上限）；当前沿仍有任务时自动隐藏防分心，前沿耗尽或命中 `reopen_trigger` 时自动展开单次复审（`reopen-node`，最多回炉 1 次）。
+- **双通道跨领域文献与 GitHub 挖掘（`lit_search.py`）**：免费接入 arXiv / Semantic Scholar（429 自动降级 OpenAlex）/ OpenReview（支持审稿意见）/ GitHub（`gh` + 纯标准库 REST API 兜底），与 Codex 原生检索互补。
+- **三档 13 阶段动态推理算力路由（`--profile`）**：
+  - 🟢 `economy`（省钱档） / 🔵 `balanced`（均衡档） / 🟣 `research-max`（科研旗舰档），含 `ultra -> max -> xhigh -> high -> medium -> low` 自动降级阶梯与 **0 Token GPU 监控/指标汇总**。
+- **零 Token 自治看门狗与自愈**：双信号卡死检测（日志静默 + GPU 利用率 ≤ 2% 连续确认）、Silent NaN/Inf 熔断、排队自动续排退避、Codex 超时自动重试、评测文件 SHA256 与 GPU 配额事后硬熔断。
+- **GitHub 策展同步（不污染 `main`）**：通过 NAS 临时 `git worktree` 自动把 `TREE.md`（Mermaid 方案树）、`PROTOCOL.md`、`EXPERIMENTS.md`、`DECISIONS.md` 同步到专用分支 `research/log`。
+
+---
+
+## 目录结构 / Repository Layout
+
+```text
+ccf-autoresearch/
+├── SKILL.md                          # Skill 入口路由与 8 条硬不变量
+├── references/
+│   ├── mission-template.md           # 结构化任务书模板（YAML Frontmatter + 中文分段）
+│   ├── exploration-ccfa.md           # 探索分层、协同机制对、缩放漏斗与保留池规范
+│   ├── literature-crossdomain.md     # 跨领域类比检索、问题导向查新与灵感卡片规范
+│   ├── analysis-cv-ml.md             # CV/多模态/ML 诊断切片、预顿悟与意外发现契约
+│   └── gatekeeper-critic.md          # 独立 Area Chair 审稿人与 7 路裁决协议
+├── scripts/
+│   ├── nas_bridge.py                 # 零依赖 NAS 直挂 / SSH 透明读写桥
+│   ├── research_state.py             # 状态机、任务书校验、硬门禁与 GitHub 策展渲染
+│   ├── research_daemon.py            # 事件驱动 0-Token 外层守护进程与看门狗
+│   ├── reasoning_profiles.py         # 三档 13 阶段动态推理路由预设
+│   └── lit_search.py                 # arXiv / S2 / OpenAlex / OpenReview / GitHub 检索工具
+└── examples/
+    └── cluster.example.json          # GPU 集群与 NAS 配置示例（无隐私信息）
+```
+
+---
+
+## 环境依赖 / Requirements
+
+- **Python 3.7+**（全部脚本仅依赖 Python 标准库，无需 `pip install` 任何第三方包）
+- **[Codex CLI](https://github.com/openai/codex)**（安装在 Linux 控制节点或本机）
+- **`tmux`**（推荐在直挂 NAS 的 Linux 控制节点内持久化运行守护进程）
+- **`remote-gpu-orchestrator`**（用于多机空闲 GPU 探测与调度；配置参考 `examples/cluster.example.json` 放到 `~/.config/remote-gpu-orchestrator/cluster.json`）
+
+---
+
+## 快速安装 / Installation
+
+直接克隆到 Codex 的 Skills 目录（推荐安装在直挂 NAS 的 Linux GPU 控制节点上；如需从 macOS 远程编排，也可在 macOS 同步克隆一份）：
+
+```bash
+git clone https://github.com/Richen7418/ccf-autoresearch.git ~/.codex/skills/ccf-autoresearch
+```
+
+*(可选)* 如果你的集群有多个节点且想从 macOS 指定默认控制节点，可设置环境变量：
+
+```bash
+export CCF_AR_CONTROL_SERVER="gpu-ctrl"
+```
+
+*(可选)* 如果服务器直连外网文献 API 受限，可为 `lit_search.py` 设置代理环境变量：
+
+```bash
+export RGO_PROXY_URL="http://127.0.0.1:7890"
+```
+
+---
+
+## 端到端使用流程 / Quick Start
+
+### Phase -1：起草并校验任务书（落盘前必做）
+
+参考 `references/mission-template.md` 填写任务书（或在 Codex 对话里直接口述需求，由 Codex 帮你整理草稿）。先做纯离线文本体检：
+
+```bash
+python3 ~/.codex/skills/ccf-autoresearch/scripts/research_state.py validate-mission \
+  --mission-file /path/to/draft_mission.md \
+  --offline
+```
+
+确认无误后，执行 NAS 实机预检并原子落盘至 `<project_dir>/.autoresearch/mission.md`：
+
+```bash
+python3 ~/.codex/skills/ccf-autoresearch/scripts/research_state.py validate-mission \
+  --mission-file /path/to/confirmed_mission.md \
+  --project-dir /mnt/nas/projects/my_project \
+  --write-to-nas
+```
+
+### Phase 0：初始化 NAS 项目契约
+
+```bash
+python3 ~/.codex/skills/ccf-autoresearch/scripts/research_state.py init \
+  --project-dir /mnt/nas/projects/my_project \
+  --repo-dir /mnt/nas/projects/my_project/repo \
+  --title "My CCF-A Research Topic" \
+  --venue "CVPR" \
+  --primary-metric "val_acc" \
+  --direction "maximize" \
+  --stage-a-min-gain 0.005 \
+  --eval-files "eval.py,data/splits.json" \
+  --github-repo "owner/my-project"
+```
+
+### Phase 1：在控制节点的 `tmux` 中启动 0-Token 自主科研循环
+
+启动前必须显式指定 **最大用卡数（`--max-gpus`）**、**时长/波次预算（`--max-hours` / `--max-waves`）**、**目标 GitHub 仓库（若开 `--sync-github`）** 以及 **推理档位（`--profile`）**：
+
+```bash
+tmux new -s autoresearch
+python3 ~/.codex/skills/ccf-autoresearch/scripts/research_daemon.py \
+  --project-dir /mnt/nas/projects/my_project \
+  --max-gpus 2 \
+  --max-hours 12 \
+  --github-repo "owner/my-project" \
+  --model gpt-6.3-astra \
+  --profile balanced \
+  --service-tier priority \
+  --poll-interval 180 \
+  --sync-github
+```
+
+*(查看三档 13 阶段推理路由配置：`python3 ~/.codex/skills/ccf-autoresearch/scripts/reasoning_profiles.py`；仅做一次模拟三审稿人 + AC 评审可加 `--final-review-only`。)*
+
+---
+
+## 三档动态推理算力路由 / Reasoning Compute Tiers
+
+| 研究阶段 | 🟢 `economy` 省钱档 | 🔵 `balanced` 均衡档 | 🟣 `research-max` 科研旗舰档 |
+|---|---|---|---|
+| 初始科研方向探索 / 跨领域文献调研 / 失败重探 | Medium | XHigh | **Ultra** |
+| 核心 Idea 设计 / 数学推导与理论分析 | Medium | XHigh | **Max** |
+| 实验方案设计 | Medium | High | High |
+| 常规代码编写 / 普通 Debug | Low | Medium | Medium |
+| 核心算法实现 | Medium | High | High |
+| 实验结果分析 | High | High | High |
+| 独立 Critic | High | XHigh | **Max** |
+| 最终模拟多审稿人评审 | High | XHigh | **Ultra** |
+| GPU 监控、指标汇总 | 0 Token | 0 Token | 0 Token |
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

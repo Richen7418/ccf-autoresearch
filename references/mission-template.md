@@ -1,0 +1,83 @@
+---
+control_server: <control_server>
+project_dir: /mnt/nas/projects/<project_name>
+repo_dir: /mnt/nas/projects/<project_name>/repo
+dataset_nas_path: /mnt/nas/datasets/<dataset_name>
+dataset_key: <dataset_key>
+conda_env: <conda_env>
+run_cmd_template: 'python train.py --data-dir "$RGO_DATA_DIR" --out-dir "$RGO_JOB_DIR"'
+venue: <CVPR|ICCV|ECCV|NeurIPS|ICML|ICLR|TPAMI>
+primary_metric: <val_acc>
+direction: <maximize|minimize>
+secondary_metrics:
+  - <tail_acc>
+  - <ood_acc>
+eval_files:
+  - <eval.py>
+  - <data/splits.json>
+stage_a_min_gain: 0.005
+max_gpus: <K>
+max_hours: <H>
+max_waves: <N>
+github_repo: <owner/repo|none>
+profile: <economy|balanced|research-max>
+reasoning_effort: ""
+model: gpt-6.3-astra
+service_tier: priority
+---
+
+# CCF-A Autoresearch Mission Charter (任务书模板)
+
+> **落盘前强制校验闭环**：
+> 1. 用户可直接口述需求或提供半成品草稿；Codex 先在对话中整理为上方 YAML Frontmatter + 下方中文正文，**不要先写盘**。
+> 2. 运行 `python3 scripts/research_state.py validate-mission --mission-file - --offline` 进行离线体检，按 **🔴 红灯必改项** 与 **🟡 黄灯科研建议** 逐项提示修改并给出补全选项，**有问题先和用户讨论**。
+> 3. 用户确认无误后，再运行实机预检并原子落盘至 NAS：
+>    `python3 scripts/research_state.py validate-mission --mission-file - --project-dir /mnt/nas/projects/<name> --write-to-nas`
+> 4. `research_daemon.py` 启动时也会自动复验 `<project_dir>/.autoresearch/mission.md`（🔴 红灯阻断，🟡 黄灯醒目提示放行；加 `--strict-mission` 可连黄灯也阻断）。
+
+---
+
+## 1. NAS 路径与运行环境（必填，推荐在直挂 NAS 的 Linux 控制节点运行）
+- **控制节点**：`<control_server>`（直挂共享 NAS，守护进程跑在控制节点的 `tmux` 里，通过 `$remote-gpu-orchestrator` 跨全集群调度空闲卡）
+- **NAS 项目根目录 (`project_dir`)**：`/mnt/nas/projects/<project_name>`
+- **NAS 代码仓路径 (`repo_dir`)**：`/mnt/nas/projects/<project_name>/repo`
+- **数据集 NAS 路径 & Scratch Key**：`/mnt/nas/datasets/<dataset_name>`（`dataset_key`: `<dataset_key>`）
+- **远端 Conda 环境 / 启动命令模板**：`env=<conda_env>`，例如 `python train.py --data-dir "$RGO_DATA_DIR" --out-dir "$RGO_JOB_DIR"`
+- **单任务算力约束**：如 `单卡 <= 24GB/40GB/80GB`，并行最多占 `K` 张空闲卡
+
+## 2. 论文定位与核心科学问题（必填，3–5 句）
+- **目标会议**：`CVPR / ICCV / ECCV / NeurIPS / ICML / ICLR / TPAMI`
+- **研究课题与核心痛点**：现有 SOTA 在什么场景/切片下存在什么本质缺陷？我们想提出什么类型的原则性贡献？
+- **不接受的伪创新**：例如「不接受靠换更大骨干/额外外部数据刷点」「不接受推理开销翻倍」「不接受堆砌无关 Trick」
+
+## 3. 评测契约与防作弊红线（必填）
+- **主指标与方向**：如 `val_acc` (`maximize`) 或 `val_loss` (`minimize`)
+- **重点关注的副指标 / 诊断切片（强烈建议填写）**：如 `tail_acc`、`small_ap`、`ood_acc`、`ece`、`modality_gap`、`visual_ablation_drop`、`peak_vram_gb`
+- **必须锁死 SHA256 的只读文件 (`eval_files`)**：如 `eval.py,data/splits.json`
+- **Stage-A 过关参考门槛 (`stage_a_min_gain`)**：如 `+0.005`（另支持目标切片显著改善或 2 点缩放斜率证据放行）
+
+## 4. Stage-A（小规模验证）与 Stage-B（全量实验）口径（必填）
+- **Stage-A 缩小问题宽度的方式**（*建议缩小问题宽度而非人为截断 Epoch，保证完整收敛与顿悟空间；若属于 LoRA/VLM 微调类天然短 epoch 任务，请在交互确认时说明*）：
+  - 例如：使用 20% 分层子集 / 小基准（如 CIFAR-100 / Mini-Bench）/ 轻量骨干（如 ViT-S / ResNet-50）/ 单固定 Seed
+- **Stage-B 全量标准（建议含多 Seed 与核心消融）**：
+  - 例如：全量数据集 + 目标旗舰骨干 + 3 Seeds（报 mean ± std）+ 核心 SOTA 基线与消融
+
+## 5. 可修改边界与绝对禁区
+- **允许探索与修改的模块**：如 `models/`、`losses/`、`train.py`、采样/对齐策略
+- **禁止触碰或违反的约束**：如 `eval.py`、`splits.json`、禁止引入重量级新外部依赖、训练显存/推理延迟硬上限
+
+## 6. 已有进展与避坑记录（老课题交接选填）
+- **当前已测 Baseline 指标**：`Stage-A = ...` / `Stage-B = ...`
+- **已踩过的坑 / 已证伪的死路（避免重跑）**：列出之前试过无效的方向
+- **当前正在运行的 `run_id`**（若有）：`run_...`
+
+## 7. 启动前必确认项（5 项缺一不可，顶部 Frontmatter 与脚本硬门禁双向校验）
+- **最大并发用卡数 (`max_gpus`)【必填】**：正整数，如 `2`（超额会被守护脚本硬拦截）
+- **持续时长或波次上限 (`max_hours` / `max_waves`)【至少填一项】**：如 `max_hours: 12` 或 `max_waves: 6`（另一项可留 `null` 或 `0`）
+- **实验存档的 GitHub 项目 (`github_repo`)【必填】**：明确写 `owner/repo` 或完整 URL（如暂不推 GitHub 请显式写 `none`）
+- **推理算力档位 (`profile` 或 `reasoning_effort`)【必填】**：三选一显式指定 `economy` / `balanced` / `research-max`（若想全程固定单一强度则留空 `profile: ""` 并显式填 `reasoning_effort`）：
+  - `economy`（🟢 省钱档：探索/Idea/核心实现 Medium，常规码/Debug Low，分析/Critic/终审 High）
+  - `balanced`（🔵 均衡档：探索/文献/Idea/数学/Critic/终审 XHigh，实验设计/核心实现/分析 High，常规码/Debug Medium）
+  - `research-max`（🟣 科研旗舰档：探索/文献/失败重探/终审 **Ultra**，核心 Idea/数学/Critic **Max**，实验设计/核心实现/分析 High，常规码/Debug Medium）
+- **模型与加速（可选）**：默认 `model: gpt-6.3-astra`（若需继承控制节点 `~/.codex/config.toml` 的默认模型可填 `""`）；加速 `service_tier: priority` 或 `""`
+- **看门狗与故障模式（可选）**：默认 `--stall-minutes 25 --nan-kill-lines 5` 且自动限次自愈（最多 2 次）；若希望失败后只做只读诊断并暂停等人审批，启动时加 `--pause-on-failure`
