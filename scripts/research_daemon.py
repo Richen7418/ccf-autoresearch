@@ -48,6 +48,8 @@ from reasoning_profiles import (  # noqa: E402
     PROFILES,
     advisory_prompt,
     builder_stage,
+    choose_critic_stage,
+    clamp_effort_to_ceiling,
     next_fallback_effort,
     planning_groups,
 )
@@ -58,9 +60,13 @@ from nas_bridge import (  # noqa: E402
     resolve_rgo_script,
 )
 from research_state import (  # noqa: E402
+    apply_result_to_tree,
     ar_paths,
+    auto_record_baseline_review,
+    build_mission_digest,
     check_stage_b_gate,
     format_mission_report,
+    format_summary_text,
     get_active_frontier_nodes,
     get_reserve_pool_nodes,
     normalize_runtime,
@@ -72,8 +78,11 @@ from research_state import (  # noqa: E402
 
 DEFAULT_MODEL = "gpt-6.3-astra"
 DEFAULT_REASONING = "high"
-DEFAULT_TIER = "priority"
+# Standard service tier by default for overnight unattended runs (saves 33%-50% vs `priority` markup;
+# pass `--service-tier priority` explicitly only when interactive fast speed is needed).
+DEFAULT_TIER = ""
 DEFAULT_CONTROL_SERVER = os.environ.get("CCF_AR_CONTROL_SERVER", "").strip() or None
+EFFORT_CEILING_CACHE = {}  # type: Dict[Tuple[str, str], str]
 
 
 def resolve_codex_bin() -> str:
@@ -281,7 +290,15 @@ def invoke_codex_turn(
     last_rc = 1
     last_out = ""
     last_err = ""
-    cur_effort = reasoning_effort
+    cache_key = (codex_mode, model or "")
+    cached_cap = EFFORT_CEILING_CACHE.get(cache_key)
+    cur_effort = clamp_effort_to_ceiling(reasoning_effort, cached_cap) if cached_cap else reasoning_effort
+    if cached_cap and cur_effort != reasoning_effort:
+        log_line(
+            "Using cached backend effort ceiling '{}' (clamped from '{}') to skip redundant probe.".format(
+                cur_effort, reasoning_effort
+            )
+        )
 
     while attempt < max_attempts:
         try:
@@ -345,8 +362,9 @@ def invoke_codex_turn(
                 fb = next_fallback_effort(cur_effort)
                 if fb:
                     effort_steps += 1
+                    EFFORT_CEILING_CACHE[cache_key] = fb
                     log_line(
-                        "Backend rejected reasoning_effort='{}'; stepping down to '{}' (fallback {}/4) and retrying...".format(
+                        "Backend rejected reasoning_effort='{}'; stepping down to '{}' (fallback {}/4, cached for session) and retrying...".format(
                             cur_effort, fb, effort_steps
                         )
                     )
@@ -379,68 +397,251 @@ def invoke_codex_turn(
     return last_rc, last_out, last_err
 
 
+def _detect_bridge_nas_root(project_dir: str, known_nas_roots: List[str]) -> str:
+    for r in sorted(known_nas_roots, key=len, reverse=True):
+        rr = r.rstrip("/")
+        if project_dir == rr or project_dir.startswith(rr + "/"):
+            return rr
+    return ""
+
+
+def auto_ingest_completed_runs(
+    bridge: NASBridge,
+    paths: Dict[str, str],
+    spec: Dict[str, Any],
+    rgo_script: str,
+    args: argparse.Namespace,
+    completed_runs: List[Dict[str, Any]],
+    active_node_ids: List[str],
+) -> Tuple[List[str], str]:
+    """Zero-token deterministic Python ingester: reads NAS metrics.json/diagnostics.json, updates tree.json & builds compact evidence packet."""
+    if not completed_runs:
+        return [], "(no completed runs this wave)"
+
+    tree = bridge.read_json(paths["tree"])
+    nodes = tree.get("nodes", {}) or {}
+    known_nas_roots = []  # type: List[str]
+    try:
+        cfg = load_cluster_config(args.config)
+        if cfg.get("nas_root"):
+            known_nas_roots.append(str(cfg["nas_root"]))
+        for s in cfg.get("servers", []):
+            if s.get("nas_root"):
+                known_nas_roots.append(str(s["nas_root"]))
+    except Exception:
+        pass
+    bridge_nas_root = _detect_bridge_nas_root(args.project_dir, known_nas_roots)
+
+    ingested_ids = []  # type: List[str]
+    evidence_lines = []  # type: List[str]
+    any_updated = False
+
+    for r in completed_runs:
+        rid = str(r.get("run_id") or "")
+        outcome = str(r.get("outcome") or "done")
+        if not rid:
+            continue
+        matched_any_job = False
+        if not args.dry_run:
+            st_args = ["status", "--run-id", rid, "--format", "json"]
+            if args.server:
+                st_args.extend(["--server", args.server])
+            try:
+                st_res = run_rgo(rgo_script, st_args, config_path=args.config, timeout=45)
+                data = parse_json_safe(st_res.stdout) if st_res.returncode == 0 else {}
+            except Exception:
+                data = {}
+            manifest = data.get("manifest", {}) or {}
+            statuses = data.get("statuses", {}) or {}
+            jobs = manifest.get("jobs", []) or []
+            for j in jobs:
+                jid = str(j.get("job_id") or "")
+                job_dir = str(j.get("job_dir") or posixpath.join(str(data.get("run_dir") or ""), "jobs", jid))
+                if bridge_nas_root and known_nas_roots:
+                    job_dir = remap_nas_path(job_dir, bridge_nas_root, known_nas_roots)
+                m_path = posixpath.join(job_dir, "metrics.json")
+                d_path = posixpath.join(job_dir, "diagnostics.json")
+                metrics = {}  # type: Dict[str, Any]
+                diagnostics = {}  # type: Dict[str, Any]
+                try:
+                    if bridge.isfile(m_path):
+                        metrics = bridge.read_json(m_path, default={}) or {}
+                except Exception:
+                    metrics = {}
+                try:
+                    if bridge.isfile(d_path):
+                        diagnostics = bridge.read_json(d_path, default={}) or {}
+                except Exception:
+                    diagnostics = {}
+
+                target_nid = ""
+                if jid in nodes:
+                    target_nid = jid
+                elif str(metrics.get("node_id") or "") in nodes:
+                    target_nid = str(metrics["node_id"])
+                elif len(jobs) == 1 and len(active_node_ids) == 1 and active_node_ids[0] in nodes:
+                    target_nid = active_node_ids[0]
+
+                if not target_nid:
+                    continue
+                matched_any_job = True
+                jstate = str((statuses.get(jid) or {}).get("state") or ("done" if outcome == "done" else "failed"))
+                rec_status = "completed" if (jstate == "done" and bool(metrics)) else "crash"
+                already = rid in (nodes[target_nid].get("run_ids") or [])
+                if not already:
+                    rec = apply_result_to_tree(
+                        bridge=bridge,
+                        paths=paths,
+                        spec=spec,
+                        tree=tree,
+                        node_id=target_nid,
+                        status=rec_status,
+                        metrics=metrics,
+                        diagnostics=diagnostics,
+                        run_id=rid,
+                        note="0-token auto-ingest ({}/{})".format(outcome, jstate),
+                        render_docs=False,
+                    )
+                    any_updated = True
+                else:
+                    n_cur = nodes[target_nid]
+                    pk = spec.get("primary_metric", "primary_metric")
+                    rec = {
+                        "node_id": target_nid,
+                        "status": n_cur.get("status"),
+                        "primary_metric": (n_cur.get("metrics") or {}).get(pk),
+                        "delta_vs_baseline": (n_cur.get("run_history") or [{}])[-1].get("delta_vs_baseline"),
+                        "unconverged_or_grokking_flag": n_cur.get("unconverged_or_grokking_flag", False),
+                        "unconverged_reasons": n_cur.get("unconverged_reasons", []),
+                        "serendipity_flag": n_cur.get("serendipity_flag", False),
+                        "serendipity_note": n_cur.get("serendipity_note", ""),
+                    }
+                if target_nid not in ingested_ids:
+                    ingested_ids.append(target_nid)
+                grad_norm = diagnostics.get("target_module_grad_norm")
+                slices = diagnostics.get("slice_metrics") or {}
+                evidence_lines.append(
+                    "- [AUTO-INGESTED] Node `{nid}` (run=`{rid}`, job=`{jid}`, state=`{st}`): "
+                    "metric=`{val}` delta=`{delta}` ep=`{ep}` best_ep=`{bep}` | "
+                    "grok/unconv=`{grok}` {greasons} | serendipity=`{ser}` {snote} | "
+                    "grad_norm=`{gn}` | slices=`{sl}` | dir=`{jdir}`".format(
+                        nid=target_nid,
+                        rid=rid,
+                        jid=jid,
+                        st=rec["status"],
+                        val=rec["primary_metric"],
+                        delta=rec["delta_vs_baseline"],
+                        ep=metrics.get("epochs_completed", "-"),
+                        bep=metrics.get("best_epoch", "-"),
+                        grok=rec["unconverged_or_grokking_flag"],
+                        greasons=";".join(rec.get("unconverged_reasons") or [])[:160],
+                        ser=rec["serendipity_flag"],
+                        snote=(rec.get("serendipity_note") or "")[:120],
+                        gn=grad_norm if grad_norm is not None else "-",
+                        sl=json.dumps(slices, ensure_ascii=False)[:180] if slices else "{}",
+                        jdir=job_dir,
+                    )
+                )
+        if not matched_any_job:
+            evidence_lines.append(
+                "- [MANUAL-CHECK NEEDED] Run `{}` (outcome={}) could not be 1-to-1 auto-matched to a tree node. Aggregate excerpt:\n{}".format(
+                    rid, outcome, str(r.get("summary", ""))[:1200]
+                )
+            )
+
+    if any_updated and not args.dry_run:
+        render_all_docs(bridge, spec, tree)
+
+    return ingested_ids, "\n".join(evidence_lines)[:4800]
+
+
+def fetch_idle_gpu_snapshot(rgo_script: str, args: argparse.Namespace) -> str:
+    """Zero-token idle-GPU snapshot to inline into Builder/Repair prompts (saves a tool roundtrip)."""
+    if getattr(args, "dry_run", False) or not os.path.isfile(rgo_script):
+        return ""
+    try:
+        res = run_rgo(rgo_script, ["probe"], config_path=args.config, timeout=25)
+        if res.returncode != 0:
+            return ""
+        lines = (res.stdout or "").splitlines()
+        out = []  # type: List[str]
+        for ln in lines:
+            if ln.startswith("| Server |") or ln.startswith("|---") or "| IDLE |" in ln:
+                out.append(ln)
+            if len(out) >= 18:
+                break
+        if len(out) <= 2:
+            return "(No IDLE GPUs detected in pre-probe; run `remote_gpu.py probe` to verify live availability.)"
+        return "\n".join(out)
+    except Exception:
+        return ""
+
+
 def build_critic_prompt(
     rt_paths: Dict[str, str],
     project_dir: str,
     wave: int,
     completed_runs: List[Dict[str, Any]],
+    mission_digest: str = "",
+    summary_text: str = "",
+    eval_status: str = "VERIFIED OK",
+    evidence_packet: str = "",
+    critic_stage: str = "critic",
 ) -> str:
     run_ids = [r.get("run_id", "") for r in completed_runs if r.get("run_id")]
-    agg_chunks = []  # type: List[str]
-    for r in completed_runs:
-        agg_chunks.append(
-            "--- Run `{}` (outcome={}) ---\n{}".format(
-                r.get("run_id", "?"),
-                r.get("outcome", "done"),
-                str(r.get("summary", ""))[:1800],
-            )
-        )
-    agg_block = "\n\n".join(agg_chunks)[:5000] if agg_chunks else "(no new run; initial wave review)"
+    inlined_evidence = evidence_packet or "(no new runs; review unreviewed nodes in tree)"
+    light_note = (
+        "\n[LIGHTWEIGHT CRITIC MODE]: This wave contains only routine unconverged/crashed/baseline signals. "
+        "Keep reasoning crisp and concise; issue EXTEND/DIAGNOSE/PIVOT cleanly without over-analyzing.\n"
+        if critic_stage == "critic_light"
+        else ""
+    )
 
     return (
-        "You are the INDEPENDENT CCF-A AREA CHAIR CRITIC for Wave {wave:03d}.\n"
-        "You have ZERO sunk-cost attachment to previous code edits. You MUST NOT edit repository code "
-        "and MUST NOT dispatch GPU jobs in this turn.\n\n"
-        "Mandatory protocol:\n"
-        "1. Read `{skill}/references/gatekeeper-critic.md`, `{skill}/references/analysis-cv-ml.md`, and "
-        "`{proj}/.autoresearch/mission.md` (if present, to stay aligned with the user's paper goals & constraints).\n"
-        "2. Run `python3 {state_script} summary {state_flags}` to inspect the NAS solution tree, "
-        "longitudinal `run_history`, and **Per-Slice Champions** table.\n"
-        "3. Run `python3 {state_script} verify-eval {state_flags}` to confirm evaluation files are untampered.\n"
-        "4. Inspect ALL completed runs from this wave: `{run_ids}` (read metrics.json & diagnostics.json on NAS; "
-        "do NOT download raw data to Mac). Combined aggregate excerpt:\n```\n{agg}\n```\n"
-        "5. For any run not yet recorded in tree.json, call `python3 {state_script} record-result {state_flags} ...` "
-        "(passing `--slice-metrics-json`, `--slice-evidence`, `--scaling-evidence`, or `--serendipity-note` when observed) "
-        "and append prediction calibration via `append-journal`.\n"
-        "6. Anti-False-Negative Checks (MANDATORY):\n"
-        "   - **Full & Silent Pre-Grokking**: NEVER `KILL` if `best_epoch` is near the end, `continuous_proxy_late_slope` "
-        "(val_loss/margin) is still improving, OR `weight_norm`/effective rank is still drifting under saturated train loss -> issue `EXTEND`.\n"
+        "You are the INDEPENDENT CCF-A AREA CHAIR CRITIC for Wave {wave:03d}.{light_note}\n"
+        "You have ZERO sunk-cost attachment to previous code edits. Do NOT edit repo code and do NOT dispatch GPU jobs.\n"
+        "**TOKEN-SAVING RULE**: All state, eval SHA256 verification, and auto-ingested NAS metrics/diagnostics are "
+        "already pre-fetched at 0 tokens below. Do NOT re-run `summary` or `verify-eval`, do NOT call `record-result` "
+        "for nodes marked `[AUTO-INGESTED]`, and do NOT re-read `SKILL.md`/`exploration-ccfa.md`. Only open raw files "
+        "or `{skill}/references/gatekeeper-critic.md` if an anomaly/unmatched run requires deeper inspection.\n\n"
+        "### 0-Token Pre-Verified Eval Locks\n{eval_status}\n\n"
+        "### Inlined Mission Digest (full file: `{proj}/.autoresearch/mission.md`)\n{mission_digest}\n\n"
+        "### Inlined NAS Tree, Per-Slice Champions & Reserve Pool Summary\n{summary_text}\n\n"
+        "### 0-Token Pre-Bundled Wave Evidence (runs: `{run_ids}`)\n{evidence}\n\n"
+        "Mandatory Critic Rules:\n"
+        "1. If any run is marked `[MANUAL-CHECK NEEDED]`, inspect its NAS outputs and record it via "
+        "`python3 {state_script} record-result {state_flags} ...`.\n"
+        "2. Anti-False-Negative Checks:\n"
+        "   - **Full & Silent Pre-Grokking**: NEVER `KILL` if `best_epoch` is near end, `continuous_proxy_late_slope` "
+        "improves, or `weight_norm`/rank drifts under saturated train loss -> issue `EXTEND`.\n"
         "   - **Scale Inversion**: If a high-ceiling Tier-1 idea trails slightly at tiny Stage-A scale, prefer `DIAGNOSE` "
-        "for a 2-point scaling-slope probe before killing; accept verified `--scaling-evidence` for Stage-B promotion.\n"
-        "   - **Pre-Kill Fidelity Gate**: NEVER issue `KILL` on a Tier-1 node without `--fidelity-verified` confirming "
-        "bug-free gradients/loss scale and native hyperparam sanity; otherwise issue `DIAGNOSE` first.\n"
-        "   - **Cross-Branch Synthesis**: Inspect Per-Slice Champions before issuing `PIVOT`; suggest `A x B` synthesis if branches complement each other.\n"
-        "   - **Serendipity / Discovery Alert**: If an extraordinary secondary-axis breakthrough or universal SOTA flaw emerged, issue `REFRAME` to alert the user.\n"
-        "   - **Lazy Reserve Pool (`PARK`)**: If a branch has strong local slice highlights (`slice_highlight`), "
-        "insufficient seeds/samples (`underpowered_sample`), or positive mean trend (`positive_mean_trend`) but "
-        "should NOT steal compute from a stronger active branch right now, issue `PARK` with `--park-reason` and "
-        "`--reopen-trigger` (max 1 revisit; NEVER re-park an already revisited node). Do NOT reopen parked nodes "
-        "while the active frontier still has strong work unless new evidence matched a `reopen_trigger`.\n"
-        "   - **Problem-Focused Novelty**: Judge novelty primarily by whether the target problem/bottleneck is solved; adapting/improving borrowed mechanisms is welcome.\n"
-        "7. Record at least one binding verdict (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`) via "
-        "`python3 {state_script} record-review {state_flags} --wave {wave} ...` (even if only `baseline_stage_a` "
-        "completed this wave, record a review on `baseline_stage_a` with `--verdict PIVOT` and directive to seed "
-        "orthogonal Tier-1 branches so the wave transitions cleanly!).\n"
-        "8. Never touch repo source code or invoke `{rgo}` dispatch. Exit cleanly once reviews are recorded on NAS."
+        "(2-point scaling probe) before `KILL`; accept verified `--scaling-evidence` for Stage-B promotion.\n"
+        "   - **Pre-Kill Fidelity Gate**: NEVER `KILL` a Tier-1 node without `--fidelity-verified` confirming bug-free "
+        "gradients/loss scale & native hyperparam sanity; otherwise issue `DIAGNOSE` first.\n"
+        "   - **Cross-Branch Synthesis**: Check Per-Slice Champions before `PIVOT`; suggest `A x B` synthesis if complementary.\n"
+        "   - **Serendipity Alert**: Major unexpected secondary-axis breakthrough or universal SOTA flaw -> issue `REFRAME`.\n"
+        "   - **Lazy Reserve Pool (`PARK`)**: Strong slice highlight (`slice_highlight`), underpowered sample/seeds "
+        "(`underpowered_sample`), or positive mean trend (`positive_mean_trend`) while a stronger main branch runs -> "
+        "`PARK` with `--park-reason` & `--reopen-trigger` (max 1 revisit; NEVER re-park revisited nodes).\n"
+        "   - **Problem-Focused Novelty**: Judge novelty primarily by whether the target problem/bottleneck is solved.\n"
+        "3. Record binding verdict(s) (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`) via:\n"
+        "   `python3 {state_script} record-review {state_flags} --wave {wave} --node-id <id> --verdict <V> ...`\n"
+        "   **IMPORTANT**: Include `[IMPL:routine]` (for checkpoint EXTEND, config/hyperparam bracket, multi-seed scaling) "
+        "OR `[IMPL:core]` (for new loss/architecture/mechanism code) inside `--directive`, and prefix with `[NEW_IDEA]` "
+        "ONLY if a brand-new hypothesis/theory turn is truly required! Optionally append 1 concise `append-journal` calibration note.\n"
+        "4. Exit immediately once verdicts are recorded on NAS."
     ).format(
         wave=wave,
+        light_note=light_note,
+        eval_status=eval_status,
         proj=project_dir,
+        mission_digest=mission_digest or "(see mission.md)",
+        summary_text=summary_text or "(run summary)",
         skill=rt_paths["skill_dir"],
         state_script=rt_paths["state_script"],
         state_flags=rt_paths["state_flags"],
         run_ids=", ".join(run_ids) if run_ids else "(none)",
-        agg=agg_block,
-        rgo=rt_paths["rgo_script"],
+        evidence=inlined_evidence,
     )
 
 
@@ -451,67 +652,77 @@ def build_builder_prompt(
     wave: int,
     max_gpus: int,
     plans: Optional[List[str]] = None,
+    mission_digest: str = "",
+    summary_text: str = "",
+    eval_status: str = "VERIFIED OK",
+    gpu_snapshot: str = "",
 ) -> str:
     if plans is None:
         research = (
-            "   - On PIVOT, kickoff or Strike >= 2, read {skill}/references/literature-crossdomain.md, "
-            "run both python3 {lit_script} bundle {state_flags} --query ... --cross-query ... and web "
-            "search, and save an Inspiration Card via lit_search.py add-card.\n"
-        ).format(skill=rt_paths["skill_dir"], **rt_paths)
+            "- If PIVOT/kickoff/Strike>=2, mine literature via `python3 {lit_script} bundle {state_flags}` "
+            "and save an Inspiration Card via `lit_search.py add-card`.\n"
+        ).format(**rt_paths)
+    elif plans:
+        research = (
+            "- Implement the approved Strategy plan in `{}` directly. Do NOT repeat literature exploration. "
+            "If it conflicts with mission/Critic/eval locks, stop before dispatch.\n"
+        ).format(", ".join(plans))
     else:
         research = (
-            "   - Implement the experimental plan using these NAS notes as evidence: {}. "
-            "Do not repeat exploration or design. If the plan conflicts with the mission, "
-            "Critic or evaluation locks, stop before dispatch.\n"
-        ).format(", ".join(plans) or "EXTEND only, follow the existing schedule directive")
+            "- Execute the latest Critic directive directly (no extra planning turn needed; design any concrete "
+            "controls/brackets/checkpoint resume right here before editing code).\n"
+        )
+
+    gpu_block = (
+        "\n### 0-Token Idle-GPU Pre-Probe Snapshot\n{}\n".format(gpu_snapshot)
+        if gpu_snapshot
+        else ""
+    )
+
     return (
         "You are the CCF-A RESEARCHER & BUILDER executing Wave {wave:03d}.\n"
-        "ALL project code, data, literature caches, and outputs MUST stay 100% on NAS (`{proj}` / `{repo}`). "
-        "NEVER write project files to the local Mac. {edit_guidance}\n"
-        "**HARD GPU QUOTA**: Total GPUs used simultaneously across ALL jobs in this wave MUST NOT exceed "
-        "`{max_gpus}` GPU(s) (sum of `--gpus` across all active jobs <= `{max_gpus}`). The daemon enforces this "
-        "cap post-turn and will kill excess/unauthorized runs!\n\n"
-        "Mandatory execution sequence:\n"
-        "1. Read `{skill}/SKILL.md`, `{skill}/references/exploration-ccfa.md`, and "
-        "`{proj}/.autoresearch/mission.md` (if present, strictly respecting all scope boundaries, NAS dataset paths, and paper constraints).\n"
-        "2. Run `python3 {state_script} summary {state_flags}` and read the latest Critic review in "
-        "`{proj}/.autoresearch/reviews/`.\n"
-        "3. Execute the Critic's binding directive strictly:\n"
+        "ALL code/data/outputs MUST stay 100% on NAS (`{proj}` / `{repo}`). NEVER write project files to Mac. {edit_guidance}\n"
+        "**HARD GPU QUOTA**: Total concurrent GPUs across ALL active jobs <= `{max_gpus}` (daemon enforces post-turn kill-switch).\n"
+        "**TOKEN-SAVING RULE**: Mission digest, NAS tree summary, latest Critic directive, eval status, and idle GPUs "
+        "are already inlined below at 0 tokens. Do NOT waste turns re-reading `SKILL.md` or `exploration-ccfa.md` or "
+        "re-running `summary`/`verify-eval` (the daemon deterministically runs SHA256 `verify-eval` post-turn).\n\n"
+        "### Eval Locks: {eval_status}\n"
+        "### Inlined Mission Digest (full file: `{proj}/.autoresearch/mission.md`)\n{mission_digest}\n\n"
+        "### Inlined NAS State & Latest Critic Directives\n{summary_text}\n"
+        "{gpu_block}\n"
+        "Execution checklist:\n"
         "{research}"
-        "   - On `EXTEND`: resume from NAS checkpoint with an extended epoch schedule (never arbitrarily truncate epochs).\n"
-        "   - On `DIAGNOSE`: run the requested fidelity/toy sanity check, 3-point native LR/WD/temp calibration bracket, "
-        "or 2-point scaling-slope probe.\n"
-        "   - On **Reserve Pool Reopen** (only when active frontier is exhausted OR Critic explicitly approved reopening a parked node): "
-        "call `python3 {state_script} reopen-node {state_flags} --node-id <parked_id> --rationale '...'` first (max 1 revisit).\n"
-        "   - On `DEEPEN` toward Stage-B large-scale batch: MUST pass "
-        "`python3 {state_script} check-stage-b {state_flags} --node-id <supporting_stage_a_id>` first! "
-        "If `baseline_stage_b` has not been recorded yet, include a paired `baseline_stage_b` (`--stage B --is-baseline`) "
-        "in the very first Stage-B `jobs.json` batch so full-scale comparisons stay apples-to-apples.\n"
-        "4. Pre-register every new node with `python3 {state_script} add-node {state_flags} ...`:\n"
-        "   - Principled co-dependent pairs `(A+B)` are allowed as one Tier-1 node via `--coupled-components`.\n"
-        "   - Native 3-point LR/WD/temperature calibration for new Tier-1 mechanisms is encouraged via `--calibration-bracket` "
-        "(do NOT stack unrelated Tier-3 add-on tricks).\n"
-        "5. Edit code cleanly on NAS repo `{repo}`, ensuring jobs emit `$RGO_JOB_DIR/metrics.json` and "
-        "`$RGO_JOB_DIR/diagnostics.json` (with `slice_metrics`, `continuous_proxy_late_slope`, `weight_norm_change_pct`, "
-        "`target_module_grad_norm`, and `serendipity` fields per `{skill}/references/analysis-cv-ml.md`).\n"
-        "6. Run `python3 {state_script} verify-eval {state_flags}` to guarantee locked eval files are untouched "
-        "(the daemon independently verifies SHA256 hashes after your turn and kills tampered runs!).\n"
-        "7. First probe the cluster via python3 {rgo} probe{rgo_flags}. Dispatch 1..K parallel GPU jobs via `python3 {rgo} dispatch{rgo_flags}` **WITHOUT `--watch`** "
-        "(STRICTLY keeping total concurrent GPUs across all active jobs <= `{max_gpus}`; if you want to queue more "
-        "experiments than `{max_gpus}`, submit at most `{max_gpus}` GPUs per wave rather than saturating the whole cluster!).\n"
-        "8. Register ALL dispatched run_id(s) on NAS:\n"
-        "   `python3 {state_script} runtime set {state_flags} --phase WAITING --wave {wave} --active-run-ids <run_id1,run_id2> --active-nodes <node_ids>`\n"
-        "9. Exit cleanly without waiting or creating any cron/scheduled timer. The outer daemon handles zero-token waiting."
+        "- On `EXTEND`: resume from NAS checkpoint with extended epochs (never arbitrarily truncate epochs).\n"
+        "- On `DIAGNOSE`: run fidelity/toy check, 3-point native LR/WD/temp bracket, or 2-point scaling-slope probe.\n"
+        "- On Reserve Pool reopen (only when active frontier exhausted or Critic approved): call "
+        "`python3 {state_script} reopen-node {state_flags} --node-id <id> --rationale '...'` first.\n"
+        "- On Stage-B `DEEPEN`: MUST pass `python3 {state_script} check-stage-b {state_flags} --node-id <stage_a_id>` "
+        "and include a paired `baseline_stage_b` (`--stage B --is-baseline`) if not yet recorded.\n"
+        "- Pre-register every new node via `python3 {state_script} add-node {state_flags} ...` (supports "
+        "`--coupled-components` for co-dependent `(A+B)` and `--calibration-bracket` for native Tier-1 calibration; "
+        "set `job_id` in `jobs.json` equal to `node_id` so 0-token auto-ingest matches results cleanly!).\n"
+        "- Edit code cleanly on NAS `{repo}`, ensuring each job writes `$RGO_JOB_DIR/metrics.json` and "
+        "`$RGO_JOB_DIR/diagnostics.json` (consult `{skill}/references/analysis-cv-ml.md` only if wiring diagnostics "
+        "for the first time).\n"
+        "- Dispatch 1..K parallel GPU jobs via `python3 {rgo} dispatch{rgo_flags}` **WITHOUT `--watch`** "
+        "(keeping concurrent GPUs <= `{max_gpus}`).\n"
+        "- Register ALL dispatched run_id(s) on NAS:\n"
+        "  `python3 {state_script} runtime set {state_flags} --phase WAITING --wave {wave} --active-run-ids <run_ids> --active-nodes <node_ids>`\n"
+        "- Exit cleanly immediately without waiting or creating cron timers."
     ).format(
         wave=wave,
         proj=project_dir,
         repo=repo_dir,
         max_gpus=max_gpus,
         edit_guidance=rt_paths["edit_guidance"],
+        eval_status=eval_status,
+        mission_digest=mission_digest or "(see mission.md)",
+        summary_text=summary_text or "(run summary)",
+        gpu_block=gpu_block,
+        research=research,
         skill=rt_paths["skill_dir"],
         state_script=rt_paths["state_script"],
         state_flags=rt_paths["state_flags"],
-        research=research,
         rgo=rt_paths["rgo_script"],
         rgo_flags=rt_paths["rgo_flags"],
     )
@@ -528,28 +739,29 @@ def build_repair_prompt(
     attempt: int,
     max_attempts: int,
     max_gpus: int,
+    gpu_snapshot: str = "",
 ) -> str:
+    gpu_block = (
+        "\n### 0-Token Idle-GPU Pre-Probe Snapshot\n{}\n".format(gpu_snapshot)
+        if gpu_snapshot
+        else ""
+    )
     return (
         "URGENT FAILURE RECOVERY (Attempt {att}/{max_att}) for Wave {wave:03d}, run `{run_id}`.\n"
-        "Other active sibling runs in this wave: `{siblings}`. Do NOT drop or clobber healthy sibling runs!\n"
-        "**HARD GPU QUOTA**: Keep total concurrent GPUs across ALL running sibling + replacement jobs <= `{max_gpus}`.\n"
-        "{edit_guidance}\n\n"
+        "Active sibling runs: `{siblings}` (do NOT drop/clobber healthy siblings). "
+        "**HARD GPU QUOTA**: total concurrent GPUs <= `{max_gpus}`. {edit_guidance}\n"
+        "{gpu_block}\n"
         "Failure event payload:\n```json\n{payload}\n```\n\n"
         "Instructions:\n"
-        "1. Inspect exact error logs on NAS via `python3 {rgo} status{rgo_flags} --run-id {run_id} --verify-live`.\n"
-        "2. Diagnose the exact root cause by failure type:\n"
-        "   - **OOM**: adjust batch size / gradient accumulation or request higher `--min-vram-gb`.\n"
-        "   - **STALL / DEADLOCK (`event=stalled`)**: inspect the process snapshot & tail lines for DDP/NCCL deadlock "
-        "(set `TORCH_NCCL_ASYNC_ERROR_HANDLING=1`, `NCCL_TIMEOUT`, verify all ranks reach barriers), DataLoader worker hang "
-        "(lower `num_workers` / disable `persistent_workers` / check shared memory), interactive stdin prompt, or hung download/NAS I/O.\n"
-        "   - **SILENT NaN/Inf (`event=nan_divergence`)**: lower LR, add gradient clipping, check bf16/fp16 overflow or log(0)/div-by-0.\n"
-        "   - **Code/Env Bug**: fix cleanly in NAS repo `{repo}`.\n"
-        "3. Run `python3 {state_script} verify-eval {state_flags}` to guarantee locked eval files are untouched.\n"
-        "4. Probe via python3 {rgo} probe{rgo_flags}. Re-dispatch ONLY the failed/stalled job(s) via `python3 {rgo} dispatch{rgo_flags}` WITHOUT `--watch`.\n"
-        "5. APPEND the replacement run_id WITHOUT overwriting sibling runs:\n"
+        "1. Inspect exact error tail on NAS via `python3 {rgo} status{rgo_flags} --run-id {run_id} --verify-live`.\n"
+        "2. Fix exact root cause in NAS repo `{repo}` (OOM -> adjust batch/grad-accum/`--min-vram-gb`; "
+        "STALL/DEADLOCK -> check DDP/NCCL timeout/barriers or DataLoader `num_workers`; "
+        "NaN/Inf -> lower LR / grad clip / fp16->bf16; code/env bug -> minimal fix). Do NOT touch locked eval files.\n"
+        "3. Re-dispatch ONLY the failed/stalled job(s) via `python3 {rgo} dispatch{rgo_flags}` WITHOUT `--watch`.\n"
+        "4. APPEND replacement run_id without dropping siblings:\n"
         "   `python3 {state_script} runtime set {state_flags} --phase WAITING --add-run-id <new_run_id>`\n"
-        "   (Only pass `--remove-run-id {run_id}` if NO healthy jobs remain running inside `{run_id}`.)\n"
-        "6. If unrecoverable, record `crash` in tree.json, append diagnosis to journal.md, and exit."
+        "   (Pass `--remove-run-id {run_id}` only if NO healthy jobs remain inside `{run_id}`.)\n"
+        "5. If unrecoverable, record `crash` in tree.json and exit."
     ).format(
         att=attempt,
         max_att=max_attempts,
@@ -558,6 +770,7 @@ def build_repair_prompt(
         siblings=", ".join(sibling_run_ids) if sibling_run_ids else "(none)",
         max_gpus=max_gpus,
         edit_guidance=rt_paths["edit_guidance"],
+        gpu_block=gpu_block,
         payload=wait_payload[:3000],
         rgo=rt_paths["rgo_script"],
         rgo_flags=rt_paths["rgo_flags"],
@@ -1326,8 +1539,14 @@ def main() -> int:
 
     def turn(stage, role, number, prompt):
         effort = efforts.get(stage, args.reasoning_effort)
-        label = "profile={} model={} role={} stage={} effort={}".format(
-            args.profile or "fixed", args.model or "inherit", role, stage, effort or "inherit")
+        label = "profile={} model={} tier={} role={} stage={} effort={}".format(
+            args.profile or "fixed",
+            args.model or "inherit",
+            args.service_tier or "standard",
+            role,
+            stage,
+            effort or "inherit",
+        )
         remaining = args.codex_timeout
         if has_hours:
             seconds = int(start_ts + args.max_hours * 3600 - time.time())
@@ -1338,16 +1557,28 @@ def main() -> int:
         log_line(label)
         # Ensure codex workdir exists on NAS (fall back to project_dir on Wave 0 if repo_dir isn't created yet)
         codex_cwd = repo_dir if (args.dry_run or bridge.exists(repo_dir)) else args.project_dir
+        # Repair retries are governed by --max-repairs-per-run; never double-burn a timed-out repair turn!
+        retries_allowed = 0 if (stage == "debug" or role == "repair") else args.max_codex_retries
         rc, out, err = invoke_codex_turn(
             prompt, codex_cwd, args.codex_mode, rgo_script, args.model, effort, args.service_tier,
             config_path=args.config, server=args.server, dry_run=args.dry_run,
-            timeout=remaining, max_retries=0 if stage == "debug" else args.max_codex_retries,
+            timeout=remaining, max_retries=retries_allowed,
         )
         if not args.dry_run:
             save_turn_log_on_nas(bridge, paths, number, role, rc, out, label + "\n" + err)
         return rc, out, err
 
-    def advisory(stages, number, previous, runs, frontier_exhausted=False, reserve_count=0, dest_override=None):
+    def advisory(
+        stages,
+        number,
+        previous,
+        runs,
+        frontier_exhausted=False,
+        reserve_count=0,
+        dest_override=None,
+        mission_digest="",
+        summary_text="",
+    ):
         role = "-".join(stages)
         path = dest_override or posixpath.join(
             paths["root"],
@@ -1360,6 +1591,8 @@ def main() -> int:
             previous, path, runs,
             frontier_exhausted=frontier_exhausted,
             reserve_count=reserve_count,
+            mission_digest=mission_digest,
+            summary_text=summary_text,
         )
         rc, out, err = turn(stages[0], role, number, prompt)
         if rc:
@@ -1394,8 +1627,15 @@ def main() -> int:
         review_dest = posixpath.join(
             paths["reviews"], "final-multi-review-wave-{:03d}.md".format(wave_num)
         )
+        final_tree = bridge.read_json(paths["tree"])
         rc, final_path, _ = advisory(
-            ["final"], wave_num, [], state["completed_wave_runs"], dest_override=review_dest
+            ["final"],
+            wave_num,
+            [],
+            state["completed_wave_runs"],
+            dest_override=review_dest,
+            mission_digest=build_mission_digest(bridge, paths),
+            summary_text=format_summary_text(bridge, spec, final_tree, runtime=state, show_reserve=True, journal_tail_lines=25),
         )
         if rc == 0:
             log_line("Final simulated multi-reviewer report saved on NAS: {}".format(final_path))
@@ -1579,6 +1819,7 @@ def main() -> int:
                             current_rid, still_running, attempt, args.max_repairs_per_run
                         )
                     )
+                    gpu_snap = fetch_idle_gpu_snapshot(rgo_script, args)
                     rp = build_repair_prompt(
                         rt_paths,
                         args.project_dir,
@@ -1590,10 +1831,13 @@ def main() -> int:
                         attempt,
                         args.max_repairs_per_run,
                         args.max_gpus,
+                        gpu_snapshot=gpu_snap,
                     )
+                    # Token-saving escalation: Attempt 1 of normal failure or NaN starts at `debug` (Low/Medium);
+                    # only hard DDP/DataLoader `stalled` deadlock or Attempt >= 2 escalates to `core` (Medium/High).
                     repair_stage = (
                         "core"
-                        if (event in ("stalled", "nan_divergence") or attempt >= 2)
+                        if (event == "stalled" or attempt >= 2)
                         else "debug"
                     )
                     rc, out, err = turn(repair_stage, "repair", wave, rp)
@@ -1685,9 +1929,28 @@ def main() -> int:
 
         # All runs in the current wave are now complete!
         completed_runs = list(runtime.get("completed_wave_runs", []))
+        active_node_ids = list(runtime.get("active_node_ids", []))
+        mission_digest = build_mission_digest(bridge, paths)
+        eval_ok, eval_issues = verify_eval_locks(bridge, spec)
+        if not eval_ok:
+            log_line("EVAL LOCK VIOLATED BEFORE CRITIC: {}".format("; ".join(eval_issues)))
+            runtime["phase"] = "BLOCKED_EVAL_TAMPER"
+            runtime["block_reason"] = "; ".join(eval_issues)
+            bridge.write_json_atomic(paths["runtime"], runtime)
+            return 6
+        eval_status_str = "VERIFIED OK (0-token SHA256 check passed before Wave {:03d})".format(wave + 1)
 
-        # --- PHASE B: INDEPENDENT CRITIC TURN (READ-ONLY AREA CHAIR, IDEMPOTENT ON RESTART) ---
+        # --- PHASE B: 0-TOKEN AUTO-INGEST + SINGLE TIERED CRITIC (NO DUPLICATE `analysis` TURN!) ---
         next_wave = wave + 1
+        ingested_node_ids = []  # type: List[str]
+        evidence_packet = ""
+        if completed_runs:
+            ingested_node_ids, evidence_packet = auto_ingest_completed_runs(
+                bridge, paths, spec, rgo_script, args, completed_runs, active_node_ids
+            )
+            if ingested_node_ids:
+                log_line("0-token auto-ingested node results into tree.json: {}".format(ingested_node_ids))
+
         tree = bridge.read_json(paths["tree"])
         already_reviewed_wave = any(
             int(r.get("wave", -1)) == next_wave for r in tree.get("reviews", [])
@@ -1698,11 +1961,42 @@ def main() -> int:
             and not n.get("critic_verdict")
             for n in tree.get("nodes", {}).values()
         )
-        if (completed_runs or has_unreviewed_result) and not (already_reviewed_wave and not completed_runs):
-            previous_reviews = len(tree.get("reviews", []))
+        # 0-Token Baseline Fast-Track: if ONLY baseline node(s) completed cleanly with valid primary metric
+        # and no non-baseline nodes await review, skip heavyweight Critic LLM turn completely!
+        nodes_map = tree.get("nodes", {}) or {}
+        pk = spec.get("primary_metric", "primary_metric")
+        baseline_fast_track = (
+            bool(completed_runs)
+            and bool(ingested_node_ids)
+            and not has_unreviewed_result
+            and not already_reviewed_wave
+            and all(
+                nodes_map.get(nid, {}).get("is_baseline")
+                and nodes_map.get(nid, {}).get("status") == "completed"
+                and (nodes_map.get(nid, {}).get("metrics") or {}).get(pk, (nodes_map.get(nid, {}).get("metrics") or {}).get("primary_metric")) is not None
+                for nid in ingested_node_ids
+            )
+        )
+        if baseline_fast_track and not args.dry_run:
+            auto_rev = auto_record_baseline_review(bridge, paths, spec, tree, next_wave, ingested_node_ids[0])
             log_line(
-                "Launching isolated CRITIC turn (Wave {:03d}, completed_runs={})...".format(
-                    next_wave, [r.get("run_id") for r in completed_runs]
+                "0-TOKEN BASELINE FAST-TRACK (Wave {:03d}): recorded baseline `{}` ({}) & skipped Critic turn!".format(
+                    next_wave, ingested_node_ids[0], auto_rev.get("rationale", "")
+                )
+            )
+            rt_post_base = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
+            rt_post_base["completed_wave_runs"] = []
+            bridge.write_json_atomic(paths["runtime"], rt_post_base)
+            tree = bridge.read_json(paths["tree"])
+        elif (completed_runs or has_unreviewed_result) and not (already_reviewed_wave and not completed_runs):
+            previous_reviews = len(tree.get("reviews", []))
+            c_stage = choose_critic_stage(tree, ingested_node_ids, completed_runs) if args.profile else "critic"
+            summary_for_critic = format_summary_text(
+                bridge, spec, tree, runtime=runtime, show_reserve=False, journal_tail_lines=15
+            )
+            log_line(
+                "Launching isolated single CRITIC turn (Wave {:03d}, stage={}, completed_runs={})...".format(
+                    next_wave, c_stage, [r.get("run_id") for r in completed_runs]
                 )
             )
             critic_prompt = build_critic_prompt(
@@ -1710,18 +2004,13 @@ def main() -> int:
                 args.project_dir,
                 next_wave,
                 completed_runs,
+                mission_digest=mission_digest,
+                summary_text=summary_for_critic,
+                eval_status=eval_status_str,
+                evidence_packet=evidence_packet,
+                critic_stage=c_stage,
             )
-            if args.profile:
-                critic_prompt += (
-                    "\nPrefix the directive with [NEW_IDEA] if it requires designing a new "
-                    "mechanism or deriving new theory."
-                )
-                if completed_runs and efforts["analysis"] != efforts["critic"]:
-                    rc, path, _ = advisory(["analysis"], next_wave, [], completed_runs)
-                    if rc:
-                        return rc
-                    critic_prompt += "\nCheck the evidence note at {} against original NAS results.".format(path)
-            rc, out, err = turn("critic", "critic", next_wave, critic_prompt)
+            rc, out, err = turn(c_stage, "critic", next_wave, critic_prompt)
             if rc != 0:
                 log_line("CRITIC turn failed rc={}: {}".format(rc, err[:400]))
                 return rc
@@ -1752,34 +2041,42 @@ def main() -> int:
                 )
                 return 0
 
-        # --- PHASE C: Only schedule planning that the current directive needs. ---
+        # --- PHASE C: UNIFIED `strategy` TURN ONLY WHEN NEEDED (0 EXTRA `design` TURNS!) ---
         plans = None
-        stage = "routine"
+        stage = "core"
+        full_tree = bridge.read_json(paths["tree"])
+        wave_reviews = [r for r in tree.get("reviews", []) if int(r.get("wave", -1)) == next_wave]
         if args.profile:
             plans = []
-            if any(r.get("wave") == next_wave and r["verdict"] == "REFRAME"
-                   for r in tree.get("reviews", [])):
+            if any(r.get("verdict") == "REFRAME" for r in wave_reviews):
                 return 0
-            full_tree = bridge.read_json(paths["tree"])
             frontier_exhausted = len(get_active_frontier_nodes(full_tree)) == 0
             reserve_count = len(get_reserve_pool_nodes(full_tree))
-            for group in planning_groups(tree, next_wave, efforts):
-                rc, path, note = advisory(
-                    group,
-                    next_wave,
-                    plans,
-                    [],
-                    frontier_exhausted=frontier_exhausted,
-                    reserve_count=reserve_count,
+            groups = planning_groups(tree, next_wave, efforts)
+            strategy_note = ""
+            if groups:
+                summary_for_plan = format_summary_text(
+                    bridge, spec, full_tree, runtime=runtime, show_reserve=False, journal_tail_lines=15
                 )
-                if rc:
-                    return rc
-                plans.append(path)
-                if "design" in group:
-                    stage = builder_stage(note)
+                for group in groups:
+                    rc, path, note = advisory(
+                        group,
+                        next_wave,
+                        plans,
+                        [],
+                        frontier_exhausted=frontier_exhausted,
+                        reserve_count=reserve_count,
+                        mission_digest=mission_digest,
+                        summary_text=summary_for_plan,
+                    )
+                    if rc:
+                        return rc
+                    plans.append(path)
+                    strategy_note = note
+            stage = builder_stage(strategy_note, wave_reviews)
 
         # Keep dispatch in the existing guarded Builder only.
-        log_line("Launching isolated BUILDER turn (Wave {:03d})...".format(next_wave))
+        log_line("Launching isolated BUILDER turn (Wave {:03d}, stage={})...".format(next_wave, stage))
         runtime = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
         if (runtime["active_run_ids"] or int(runtime.get("wave", 0)) != wave
                 or str(runtime.get("phase")).startswith(("BLOCKED", "REFRAME"))):
@@ -1794,13 +2091,21 @@ def main() -> int:
             runtime["phase"] = "BUILDING"
             bridge.write_json_atomic(paths["runtime"], runtime)
 
+        summary_for_builder = format_summary_text(
+            bridge, spec, full_tree, runtime=runtime, show_reserve=False, journal_tail_lines=10
+        )
+        gpu_snap = fetch_idle_gpu_snapshot(rgo_script, args)
         builder_prompt = build_builder_prompt(
             rt_paths,
             args.project_dir,
             repo_dir,
             next_wave,
             args.max_gpus,
-            plans,
+            plans=plans,
+            mission_digest=mission_digest,
+            summary_text=summary_for_builder,
+            eval_status=eval_status_str,
+            gpu_snapshot=gpu_snap,
         )
         rc, out, err = turn(stage, "builder", next_wave, builder_prompt)
         if rc != 0:

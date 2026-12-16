@@ -834,51 +834,52 @@ def cmd_add_node(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_record_result(args: argparse.Namespace) -> int:
-    bridge = NASBridge(
-        args.project_dir,
-        server=args.server,
-        config_path=args.config,
-        force_local=args.local,
-    )
-    paths = ar_paths(bridge)
-    spec = bridge.read_json(paths["spec"])
-    tree = bridge.read_json(paths["tree"])
+def apply_result_to_tree(
+    bridge: NASBridge,
+    paths: Dict[str, str],
+    spec: Dict[str, Any],
+    tree: Dict[str, Any],
+    node_id: str,
+    status: str,
+    metrics: Dict[str, Any],
+    diagnostics: Optional[Dict[str, Any]] = None,
+    slice_metrics_override: Optional[Dict[str, Any]] = None,
+    run_id: str = "",
+    commit: str = "",
+    slice_evidence: str = "",
+    scaling_evidence: str = "",
+    serendipity_note: str = "",
+    fidelity_verified: bool = False,
+    note: str = "",
+    render_docs: bool = True,
+) -> Dict[str, Any]:
+    """Deterministically record one completed/crashed run result into NAS tree.json & ledger.tsv (0 LLM tokens)."""
     nodes = tree.get("nodes", {})
+    if node_id not in nodes:
+        raise KeyError("node_id '{}' not found.".format(node_id))
 
-    if args.node_id not in nodes:
-        print("ERROR: node_id '{}' not found.".format(args.node_id), file=sys.stderr)
-        return 2
-
-    node = nodes[args.node_id]
-    metrics = json.loads(args.metrics_json) if args.metrics_json else {}
-    diagnostics = json.loads(args.diagnostics_json) if args.diagnostics_json else {}
-
-    if args.metrics_file:
-        metrics = bridge.read_json(args.metrics_file)
-    if args.diagnostics_file and bridge.isfile(args.diagnostics_file):
-        diagnostics = bridge.read_json(args.diagnostics_file)
-
+    node = nodes[node_id]
+    diagnostics = diagnostics or {}
     slice_metrics = {}  # type: Dict[str, Any]
     if isinstance(diagnostics.get("slice_metrics"), dict):
         slice_metrics.update(diagnostics["slice_metrics"])
-    if args.slice_metrics_json:
-        slice_metrics.update(json.loads(args.slice_metrics_json))
+    if slice_metrics_override:
+        slice_metrics.update(slice_metrics_override)
 
     node["metrics"] = metrics
     node["diagnostics"] = diagnostics
     if slice_metrics:
         node["slice_metrics"] = slice_metrics
-    node["status"] = args.status
-    if args.run_id and args.run_id not in node["run_ids"]:
-        node["run_ids"].append(args.run_id)
-    if args.commit:
-        node["commit"] = args.commit
-    if args.slice_evidence:
-        node["slice_evidence"] = args.slice_evidence
-    if args.scaling_evidence:
-        node["scaling_evidence"] = args.scaling_evidence
-    if args.fidelity_verified:
+    node["status"] = status
+    if run_id and run_id not in node["run_ids"]:
+        node["run_ids"].append(run_id)
+    if commit:
+        node["commit"] = commit
+    if slice_evidence:
+        node["slice_evidence"] = slice_evidence
+    if scaling_evidence:
+        node["scaling_evidence"] = scaling_evidence
+    if fidelity_verified:
         node["fidelity_verified"] = True
     node["updated_at"] = now_iso()
 
@@ -901,7 +902,7 @@ def cmd_record_result(args: argparse.Namespace) -> int:
     node["unconverged_or_grokking_flag"] = unconverged
     node["unconverged_reasons"] = grok_reasons
 
-    ser_flag, ser_note = detect_serendipity(diagnostics, args.serendipity_note or "")
+    ser_flag, ser_note = detect_serendipity(diagnostics, serendipity_note or "")
     if ser_flag:
         node["serendipity_flag"] = True
         node["serendipity_note"] = ser_note
@@ -910,8 +911,8 @@ def cmd_record_result(args: argparse.Namespace) -> int:
     node.setdefault("run_history", []).append(
         {
             "timestamp": now_iso(),
-            "run_id": args.run_id or "",
-            "status": args.status,
+            "run_id": run_id or "",
+            "status": status,
             "epochs_completed": metrics.get("epochs_completed"),
             "best_epoch": metrics.get("best_epoch"),
             "primary_metric": val,
@@ -919,14 +920,14 @@ def cmd_record_result(args: argparse.Namespace) -> int:
             "unconverged_or_grokking_flag": unconverged,
             "serendipity_flag": ser_flag,
             "slice_metrics": slice_metrics,
-            "note": args.note or "",
+            "note": note or "",
         }
     )
 
     # Update strike counter ONLY for converged, non-serendipitous, non-scaling-positive completed runs
     parent_id = node.get("parent_id")
     if (
-        args.status == "completed"
+        status == "completed"
         and not node.get("is_baseline")
         and not unconverged
         and not ser_flag
@@ -959,40 +960,120 @@ def cmd_record_result(args: argparse.Namespace) -> int:
 
     row = "{ts}\t{nid}\t{pid}\tT{tier}\t{stage}\t{status}\t{rid}\t{ep}\t{val}\t{delta}\t{flags}\t{verdict}\t{note}\n".format(
         ts=now_iso(),
-        nid=args.node_id,
+        nid=node_id,
         pid=node.get("parent_id") or "-",
         tier=node.get("tier", 1),
         stage=node.get("stage", "A"),
-        status=args.status,
-        rid=args.run_id or "-",
+        status=status,
+        rid=run_id or "-",
         ep=metrics.get("epochs_completed", "-"),
         val="" if val is None else "{:.5f}".format(float(val)),
         delta="" if delta is None else "{:+.5f}".format(delta),
         flags=",".join(flags) or "-",
         verdict=node.get("critic_verdict") or "-",
-        note=(args.note or "").replace("\t", " ").replace("\n", " "),
+        note=(note or "").replace("\t", " ").replace("\n", " "),
     )
     bridge.append_text(paths["ledger"], row)
-    render_all_docs(bridge, spec, tree)
+    if render_docs:
+        render_all_docs(bridge, spec, tree)
 
-    print(
-        json.dumps(
-            {
-                "node_id": args.node_id,
-                "status": args.status,
-                "primary_metric": val,
-                "delta_vs_baseline": None if delta is None else round(delta, 6),
-                "run_history_len": len(node.get("run_history", [])),
-                "strikes": node.get("strikes", 0),
-                "unconverged_or_grokking_flag": unconverged,
-                "unconverged_reasons": grok_reasons,
-                "serendipity_flag": ser_flag,
-                "serendipity_note": ser_note,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+    return {
+        "node_id": node_id,
+        "status": status,
+        "primary_metric": val,
+        "delta_vs_baseline": None if delta is None else round(delta, 6),
+        "run_history_len": len(node.get("run_history", [])),
+        "strikes": node.get("strikes", 0),
+        "unconverged_or_grokking_flag": unconverged,
+        "unconverged_reasons": grok_reasons,
+        "serendipity_flag": ser_flag,
+        "serendipity_note": ser_note,
+    }
+
+
+def auto_record_baseline_review(
+    bridge: NASBridge,
+    paths: Dict[str, str],
+    spec: Dict[str, Any],
+    tree: Dict[str, Any],
+    wave: int,
+    node_id: str,
+) -> Dict[str, Any]:
+    """Zero-token deterministic review for baseline-only waves (skips unnecessary Max/XHigh Critic)."""
+    node = tree.get("nodes", {}).get(node_id)
+    if not node or not node.get("is_baseline"):
+        raise ValueError("Node '{}' is not a baseline node.".format(node_id))
+    primary_key = spec.get("primary_metric", "primary_metric")
+    val = (node.get("metrics") or {}).get(primary_key, (node.get("metrics") or {}).get("primary_metric"))
+    node["status"] = "keep"
+    node["critic_verdict"] = "PIVOT"
+    node["updated_at"] = now_iso()
+    review = {
+        "wave": int(wave),
+        "timestamp": now_iso(),
+        "node_id": node_id,
+        "verdict": "PIVOT",
+        "approve_stage_b": False,
+        "fidelity_verified": True,
+        "scores": {},
+        "rationale": "Zero-token auto-ingest: Stage-{} baseline established ({}={}). Skipping heavyweight Critic turn.".format(
+            node.get("stage", "A"), primary_key, val
+        ),
+        "directive": "[NEW_IDEA] Baseline established. Seed 1-2 orthogonal Tier-1 Stage-A hypotheses targeting the core bottleneck.",
+        "auto_fast_track": True,
+    }
+    tree.setdefault("reviews", []).append(review)
+    tree["updated_at"] = now_iso()
+    bridge.write_json_atomic(paths["tree"], tree)
+    render_all_docs(bridge, spec, tree)
+    return review
+
+
+def cmd_record_result(args: argparse.Namespace) -> int:
+    bridge = NASBridge(
+        args.project_dir,
+        server=args.server,
+        config_path=args.config,
+        force_local=args.local,
     )
+    paths = ar_paths(bridge)
+    spec = bridge.read_json(paths["spec"])
+    tree = bridge.read_json(paths["tree"])
+    nodes = tree.get("nodes", {})
+
+    if args.node_id not in nodes:
+        print("ERROR: node_id '{}' not found.".format(args.node_id), file=sys.stderr)
+        return 2
+
+    metrics = json.loads(args.metrics_json) if args.metrics_json else {}
+    diagnostics = json.loads(args.diagnostics_json) if args.diagnostics_json else {}
+
+    if args.metrics_file:
+        metrics = bridge.read_json(args.metrics_file)
+    if args.diagnostics_file and bridge.isfile(args.diagnostics_file):
+        diagnostics = bridge.read_json(args.diagnostics_file)
+
+    slice_override = json.loads(args.slice_metrics_json) if args.slice_metrics_json else None
+    out = apply_result_to_tree(
+        bridge=bridge,
+        paths=paths,
+        spec=spec,
+        tree=tree,
+        node_id=args.node_id,
+        status=args.status,
+        metrics=metrics,
+        diagnostics=diagnostics,
+        slice_metrics_override=slice_override,
+        run_id=args.run_id or "",
+        commit=args.commit or "",
+        slice_evidence=args.slice_evidence or "",
+        scaling_evidence=args.scaling_evidence or "",
+        serendipity_note=args.serendipity_note or "",
+        fidelity_verified=bool(args.fidelity_verified),
+        note=args.note or "",
+        render_docs=True,
+    )
+    print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -1251,19 +1332,20 @@ def cmd_check_stage_b(args: argparse.Namespace) -> int:
     return 0 if passed else 2
 
 
-def cmd_summary(args: argparse.Namespace) -> int:
-    bridge = NASBridge(
-        args.project_dir,
-        server=args.server,
-        config_path=args.config,
-        force_local=args.local,
-    )
+def format_summary_text(
+    bridge: NASBridge,
+    spec: Dict[str, Any],
+    tree: Dict[str, Any],
+    runtime: Optional[Dict[str, Any]] = None,
+    show_reserve: bool = False,
+    journal_tail_lines: int = 40,
+) -> str:
+    """Render compact NAS state summary in Python (0 LLM tokens; reusable by CLI and daemon prompts)."""
     paths = ar_paths(bridge)
-    spec = bridge.read_json(paths["spec"])
-    tree = bridge.read_json(paths["tree"])
-    runtime = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
+    if runtime is None:
+        runtime = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
     journal_text = bridge.read_text(paths["journal"], default="")
-    journal_lines = journal_text.splitlines()[-40:]
+    journal_lines = journal_text.splitlines()[-journal_tail_lines:] if journal_tail_lines > 0 else []
 
     primary_key = spec.get("primary_metric", "primary_metric")
     direction = spec.get("direction", "maximize")
@@ -1355,7 +1437,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
     lines.append("")
     if not parked_nodes:
         lines.append("- **Active Frontier**: `{}` | **Reserve Pool**: `0` parked.".format(active_frontier or "EXHAUSTED"))
-    elif active_frontier and not getattr(args, "show_reserve", False):
+    elif active_frontier and not show_reserve:
         lines.append(
             "- **Active Frontier**: `{}` | **Reserve Pool**: `{}` parked candidate(s) "
             "*(deferred/hidden while active frontier has work; auto-expands when frontier is exhausted, or pass `--show-reserve`)*.".format(
@@ -1404,7 +1486,69 @@ def cmd_summary(args: argparse.Namespace) -> int:
         lines.append("## Recent Journal Tail")
         lines.extend(journal_lines)
 
-    print("\n".join(lines))
+    return "\n".join(lines)
+
+
+def build_mission_digest(bridge: NASBridge, paths: Dict[str, str], max_chars: int = 1600) -> str:
+    """Build a compact 0-token Mission Charter digest to inline into prompts (avoids full file reads every turn)."""
+    if not bridge.isfile(paths["mission"]):
+        return "(no mission.md found)"
+    raw = bridge.read_text(paths["mission"], default="")
+    has_fm, meta, body, _ = parse_mission_frontmatter(raw)
+    chunks = []  # type: List[str]
+    if has_fm and meta:
+        chunks.append(
+            "- Venue: `{}` | Metric: `{}` (`{}`) | Secondary: `{}` | Eval Locks: `{}`".format(
+                meta.get("venue", ""),
+                meta.get("primary_metric", ""),
+                meta.get("direction", ""),
+                ", ".join(_as_str_list(meta.get("secondary_metrics"))) or "none",
+                ", ".join(_as_str_list(meta.get("eval_files"))) or "none",
+            )
+        )
+        chunks.append(
+            "- NAS Repo: `{}` | Dataset: `{}` (key=`{}`) | Env: `{}` | Cmd: `{}`".format(
+                meta.get("repo_dir", ""),
+                meta.get("dataset_nas_path", ""),
+                meta.get("dataset_key", ""),
+                meta.get("conda_env", ""),
+                meta.get("run_cmd_template", ""),
+            )
+        )
+    sections = _extract_markdown_sections(body)
+    for label, kws, cap in (
+        ("Problem", ("论文定位", "科学问题", "痛点", "problem"), 420),
+        ("Stage-A/B", ("stage-a", "stage-b", "小规模", "全量", "口径"), 480),
+        ("Boundaries", ("可修改", "边界", "禁区", "boundary", "constraint"), 320),
+    ):
+        txt = _find_section_text(sections, kws)
+        if txt:
+            one_line = re.sub(r"\s+", " ", txt).strip()[:cap]
+            chunks.append("- **{}**: {}".format(label, one_line))
+    return "\n".join(chunks)[:max_chars]
+
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    bridge = NASBridge(
+        args.project_dir,
+        server=args.server,
+        config_path=args.config,
+        force_local=args.local,
+    )
+    paths = ar_paths(bridge)
+    spec = bridge.read_json(paths["spec"])
+    tree = bridge.read_json(paths["tree"])
+    runtime = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
+    print(
+        format_summary_text(
+            bridge,
+            spec,
+            tree,
+            runtime=runtime,
+            show_reserve=bool(getattr(args, "show_reserve", False)),
+            journal_tail_lines=40,
+        )
+    )
     return 0
 
 
@@ -2143,7 +2287,7 @@ def validate_mission_text(
             add_red(
                 pname,
                 "`{}` 指向本地 Mac 或临时目录 (`{}`)，违反 100% NAS 持久化红线！".format(pname, pval),
-                "请改为共享 NAS 路径（例如 `/mnt/nas/projects/...`），切勿落盘在本机。",
+                "请改为 NAS 路径（例如 `/mnt/nas/projects/...`），切勿落盘在本机。",
             )
         elif "nas" not in pval.lower():
             add_yellow(
@@ -2168,8 +2312,8 @@ def validate_mission_text(
         elif _is_forbidden_local_path(dataset_nas_path):
             add_red(
                 "dataset_nas_path",
-                "`dataset_nas_path` 指向 Mac/临时路径 (`{}`)，违反零本地落盘原则！".format(dataset_nas_path),
-                "请改为共享 NAS 数据集路径（`/mnt/nas/datasets/...`）。",
+                "`dataset_nas_path` 指向 Mac/临时路径 (`{}`)，违反零 Mac 落盘原则！".format(dataset_nas_path),
+                "请改为 NAS 数据集路径（`/mnt/nas/datasets/...`）。",
             )
 
     if not conda_env:

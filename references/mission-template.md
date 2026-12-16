@@ -23,7 +23,7 @@ github_repo: <owner/repo|none>
 profile: <economy|balanced|research-max>
 reasoning_effort: ""
 model: gpt-6.3-astra
-service_tier: priority
+service_tier: ""
 ---
 
 # CCF-A Autoresearch Mission Charter (任务书模板)
@@ -75,9 +75,9 @@ service_tier: priority
 - **最大并发用卡数 (`max_gpus`)【必填】**：正整数，如 `2`（超额会被守护脚本硬拦截）
 - **持续时长或波次上限 (`max_hours` / `max_waves`)【至少填一项】**：如 `max_hours: 12` 或 `max_waves: 6`（另一项可留 `null` 或 `0`）
 - **实验存档的 GitHub 项目 (`github_repo`)【必填】**：明确写 `owner/repo` 或完整 URL（如暂不推 GitHub 请显式写 `none`）
-- **推理算力档位 (`profile` 或 `reasoning_effort`)【必填】**：三选一显式指定 `economy` / `balanced` / `research-max`（若想全程固定单一强度则留空 `profile: ""` 并显式填 `reasoning_effort`）：
-  - `economy`（🟢 省钱档：探索/Idea/核心实现 Medium，常规码/Debug Low，分析/Critic/终审 High）
-  - `balanced`（🔵 均衡档：探索/文献/Idea/数学/Critic/终审 XHigh，实验设计/核心实现/分析 High，常规码/Debug Medium）
-  - `research-max`（🟣 科研旗舰档：探索/文献/失败重探/终审 **Ultra**，核心 Idea/数学/Critic **Max**，实验设计/核心实现/分析 High，常规码/Debug Medium）
-- **模型与加速（可选）**：默认 `model: gpt-6.3-astra`（若需继承控制节点 `~/.codex/config.toml` 的默认模型可填 `""`）；加速 `service_tier: priority` 或 `""`
+- **推理算力档位 (`profile` 或 `reasoning_effort`)【必填】**：三选一显式指定 `economy` / `balanced` / `research-max`（已全档合并 `explore+idea` 为单次 `strategy`、合并 `design` 进 `builder`、去掉冗余 `analysis` 回合并引入 0-Token 证据包与 `critic_light`）：
+  - `economy`（🟢 省钱档：战略探索+Idea `Medium`，关键 Critic/终审 `High`，轻量复核/核心实现 `Medium`，常规码/Debug `Low`）
+  - `balanced`（🔵 均衡档：战略探索+Idea/关键 Critic/终审 `XHigh`，轻量复核/核心实现 `High`，常规码/Debug `Medium`）
+  - `research-max`（🟣 科研旗舰档：战略探索+Idea/终审 **`Ultra`**，关键 Critic **`Max`**，轻量复核/核心实现 `High`，常规码/Debug `Medium`）
+- **模型与加速（可选）**：默认 `model: gpt-6.3-astra`（若需继承控制节点 `~/.codex/config.toml` 的默认模型可填 `""`）；通宵挂机默认标准档 `service_tier: ""`（省 33%–50% 成本，仅交互调试需要加速时设 `priority`）
 - **看门狗与故障模式（可选）**：默认 `--stall-minutes 25 --nan-kill-lines 5` 且自动限次自愈（最多 2 次）；若希望失败后只做只读诊断并暂停等人审批，启动时加 `--pause-on-failure`

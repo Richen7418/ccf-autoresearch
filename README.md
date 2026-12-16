@@ -19,8 +19,9 @@
   - **Tier-1 原生超参校准 vs. 禁止无原则堆 Trick**，支持协同机制对 `(A+B)`、Pre-Kill Fidelity 保真门禁、Per-Slice Champions 跨分支综合、Serendipity 意外发现保护（`REFRAME`）。
 - **懒加载潜力方法保留池（Lazy Reserve Pool）**：局部切片亮眼、样本/Seed 不足或均值正向的非主线方向以 `PARK` 入池（Top-5 上限）；当前沿仍有任务时自动隐藏防分心，前沿耗尽或命中 `reopen_trigger` 时自动展开单次复审（`reopen-node`，最多回炉 1 次）。
 - **双通道跨领域文献与 GitHub 挖掘（`lit_search.py`）**：免费接入 arXiv / Semantic Scholar（429 自动降级 OpenAlex）/ OpenReview（支持审稿意见）/ GitHub（`gh` + 纯标准库 REST API 兜底），与 Codex 原生检索互补。
-- **三档 13 阶段动态推理算力路由（`--profile`）**：
-  - 🟢 `economy`（省钱档） / 🔵 `balanced`（均衡档） / 🟣 `research-max`（科研旗舰档），含 `ultra -> max -> xhigh -> high -> medium -> low` 自动降级阶梯与 **0 Token GPU 监控/指标汇总**。
+- **三档 0-Token 预打包 + 动态推理路由（`--profile`）**：
+  - 🟢 `economy`（省钱档） / 🔵 `balanced`（均衡档） / 🟣 `research-max`（科研旗舰档）；
+  - 全档位已消除冗余 `analysis` 与独立 `design` 回合，合并 `explore + idea` 为单一 `strategy` 回合，引入 **0-Token Python 自动录入证据包 + 纯 Baseline 0-Token 快通 + 分级 `critic_light`**，单波冷启动次数压缩至 2–3 次（节省 50%–75% Token），且通宵无人值守默认标准 `service_tier`（省去 33%–50% 加速溢价），含会话级缓存的 `ultra -> max -> xhigh -> high -> medium -> low` 自动降级阶梯。
 - **零 Token 自治看门狗与自愈**：双信号卡死检测（日志静默 + GPU 利用率 ≤ 2% 连续确认）、Silent NaN/Inf 熔断、排队自动续排退避、Codex 超时自动重试、评测文件 SHA256 与 GPU 配额事后硬熔断。
 - **GitHub 策展同步（不污染 `main`）**：通过 NAS 临时 `git worktree` 自动把 `TREE.md`（Mermaid 方案树）、`PROTOCOL.md`、`EXPERIMENTS.md`、`DECISIONS.md` 同步到专用分支 `research/log`。
 
@@ -129,28 +130,26 @@ python3 ~/.codex/skills/ccf-autoresearch/scripts/research_daemon.py \
   --github-repo "owner/my-project" \
   --model gpt-6.3-astra \
   --profile balanced \
-  --service-tier priority \
   --poll-interval 180 \
   --sync-github
 ```
 
-*(查看三档 13 阶段推理路由配置：`python3 ~/.codex/skills/ccf-autoresearch/scripts/reasoning_profiles.py`；仅做一次模拟三审稿人 + AC 评审可加 `--final-review-only`。)*
+*(默认使用标准 `service_tier=""` 节省通宵挂机成本，交互调试需要加速时可加 `--service-tier priority`；查看三档精简路由配置：`python3 ~/.codex/skills/ccf-autoresearch/scripts/reasoning_profiles.py`；仅做一次模拟三审稿人 + AC 评审可加 `--final-review-only`。)*
 
 ---
 
-## 三档动态推理算力路由 / Reasoning Compute Tiers
+## 三档动态推理算力路由（省 Token 优化版） / Reasoning Compute Tiers
 
 | 研究阶段 | 🟢 `economy` 省钱档 | 🔵 `balanced` 均衡档 | 🟣 `research-max` 科研旗舰档 |
 |---|---|---|---|
-| 初始科研方向探索 / 跨领域文献调研 / 失败重探 | Medium | XHigh | **Ultra** |
-| 核心 Idea 设计 / 数学推导与理论分析 | Medium | XHigh | **Max** |
-| 实验方案设计 | Medium | High | High |
-| 常规代码编写 / 普通 Debug | Low | Medium | Medium |
-| 核心算法实现 | Medium | High | High |
-| 实验结果分析 | High | High | High |
-| 独立 Critic | High | XHigh | **Max** |
-| 最终模拟多审稿人评审 | High | XHigh | **Ultra** |
-| GPU 监控、指标汇总 | 0 Token | 0 Token | 0 Token |
+| 战略探索 + 跨领域文献 + 核心 Idea + 理论推导 (`strategy`，单回合合并) | Medium | XHigh | **Ultra** |
+| 关键科学裁决 Critic (`critic`：Stage-B 晋级 / `KILL` / `PIVOT` / `REFRAME`) | High | XHigh | **Max** |
+| 轻量复核 Critic (`critic_light`：未收敛续跑 / 全崩溃 / 基线兜底) | Medium | High | High |
+| 核心算法实现 & 实验设计 (`core`，合并无额外 design 回合) | Medium | High | High |
+| 常规代码编写 / 续跑 / 配置 Wiring (`routine`) | Low | Medium | Medium |
+| 首次工程 Debug / OOM / NaN 初修 (`debug`) | Low | Medium | Medium |
+| 最终模拟多审稿人评审 (`final`，仅 `--final-review-only`) | High | XHigh | **Ultra** |
+| GPU 监控、指标聚合、证据打包、`verify-eval`、纯 Baseline 首跑快通 | **0 Token** | **0 Token** | **0 Token** |
 
 ---
 

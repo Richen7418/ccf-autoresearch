@@ -97,7 +97,7 @@ Always map user launch preferences explicitly to `research_daemon.py` flags befo
 - Duration / waves (**AT LEAST ONE REQUIRED**): `--max-hours <H>` (e.g. `12`) and/or `--max-waves <N>` (e.g. `6`).
 - Target GitHub repository (**REQUIRED if syncing**): `--github-repo <owner/repo|url> --sync-github` (verified against `origin` before pushing to `research/log`; omit `--sync-github` if user opts out).
 - Reasoning compute tier (**REQUIRED — ask the user!**): map 省钱档 -> `--profile economy`, 均衡档 -> `--profile balanced`, 科研旗舰档 -> `--profile research-max`. (Only use `--reasoning-effort <level>` instead of `--profile` if the user explicitly asks for one uniform effort across every stage.)
-- Fast acceleration on/off: `--service-tier priority` (Fast ON) vs. `--service-tier ""` (Fast OFF / standard tier).
+- Fast acceleration on/off: **default standard tier `--service-tier ""`** (saves 33%–50% token/credit cost during unattended multi-hour GPU runs); pass `--service-tier priority` ONLY if the user explicitly requests fast interactive acceleration.
 
 ```bash
 # Run inside tmux on your Linux control host (direct NAS mount):
@@ -108,40 +108,37 @@ python3 ~/.codex/skills/ccf-autoresearch/scripts/research_daemon.py \
   --github-repo "<USER_CONFIRMED_OWNER/REPO>" \
   --model gpt-6.3-astra \
   --profile <USER_SELECTED_TIER: economy|balanced|research-max> \
-  --service-tier priority \
   --poll-interval 180 \
   --sync-github
 ```
 *(When running directly inside `tmux` on a Linux server with NAS mounted, `--codex-mode` auto-defaults to `local` using that host's `~/.codex/config.toml` provider—pass `--model ""` to inherit your configured default model. If invoked from macOS, `--codex-mode` defaults to `remote` on the configured control server (`--server` / `$CCF_AR_CONTROL_SERVER` / first reachable `codex`-tagged host in `cluster.json`) so nothing runs or persists on Mac; pass `--codex-mode local` on macOS only if you want to use your local macOS Codex quota while keeping 100% project files on NAS and keeping the Mac awake.)*
 
-### Reasoning Compute Tiers (Per-Stage Dynamic Effort Routing)
+### Reasoning Compute Tiers (Token-Optimized Per-Stage Dynamic Effort Routing)
 
 | 研究阶段 (Research Stage) | 🟢 `economy` 省钱档 | 🔵 `balanced` 均衡档 | 🟣 `research-max` 科研旗舰档 |
 |---|---|---|---|
-| 初始科研方向探索 (`explore`) | Medium | XHigh | **Ultra** |
-| 跨领域文献调研 (`explore`) | Medium | XHigh | **Ultra** |
-| 核心 Idea 设计 (`idea`) | Medium | XHigh | **Max** |
-| 数学推导与理论分析 (`idea`) | Medium | XHigh | **Max** |
-| 实验方案设计 (`design`) | Medium | High | High |
-| 常规代码编写 (`routine`) | Low | Medium | Medium |
-| 核心算法实现 (`core`) | Medium | High | High |
-| 普通 Debug (`debug`) | Low | Medium | Medium |
-| 实验结果分析 (`analysis`) | High | High | High |
-| 独立 Critic (`critic`) | High | XHigh | **Max** |
-| 连续失败后重新探索 (`explore`) | Medium | XHigh | **Ultra** |
-| 最终模拟多审稿人评审 (`final`) | High | XHigh | **Ultra** |
-| GPU 监控、指标汇总 | 0 Token | 0 Token | 0 Token |
+| 战略探索 + 跨领域文献 + 核心 Idea + 理论推导 (`strategy`，单回合合并) | Medium | XHigh | **Ultra** |
+| 关键科学裁决 Critic (`critic`：晋级 Stage-B / `KILL` / `PIVOT` / `REFRAME`) | High | XHigh | **Max** |
+| 轻量复核 Critic (`critic_light`：未收敛续跑 / 全崩溃 / 基线兜底) | Medium | High | High |
+| 核心算法实现 & 实验设计 (`core`，与设计合并零额外回合) | Medium | High | High |
+| 常规代码编写 / 续跑 / 配置 Wiring (`routine`) | Low | Medium | Medium |
+| 首次工程 Debug / OOM / NaN 初修 (`debug`) | Low | Medium | Medium |
+| 最终模拟多审稿人评审 (`final`，仅 `--final-review-only`) | High | XHigh | **Ultra** |
+| GPU 监控、指标聚合、证据打包、`verify-eval`、纯 Baseline 首跑快通 | **0 Token** | **0 Token** | **0 Token** |
 
-Use `python3 scripts/reasoning_profiles.py` to inspect presets offline. Adjacent planning steps at equal effort share one advisory turn; routine `EXTEND` skips heavy planning. If a backend rejects `ultra`/`max`, `research_daemon.py` steps down gracefully along the fallback ladder (`ultra -> max -> xhigh -> high -> medium -> low`). Short advisory notes stay on NAS under `.autoresearch/runtime/notes/`.
+Use `python3 scripts/reasoning_profiles.py` to inspect presets offline. **Token-saving mechanics across all 3 tiers**:
+- **Zero redundant `analysis` or `design` turns**: Python auto-ingests NAS `metrics.json`/`diagnostics.json`, runs `verify-eval`, pre-fetches idle GPUs, and inlines compact `mission.md` + `summary` digests into prompts (eliminating ~50%–75% cold-start & file-re-read token overhead).
+- **Zero-Token Baseline Fast-Track & Tiered Critic**: Unambiguous baseline-only waves auto-record at 0 tokens and jump straight to `strategy`; unconverged `EXTEND` / all-crash waves route to `critic_light` rather than burning `Max`/`XHigh`; sibling `PARK`/`KILL` verdicts never trigger `strategy` while active `DEEPEN`/`EXTEND`/`DIAGNOSE` work exists.
+- **Cached Effort Fallback**: If a backend rejects `ultra`/`max`, `research_daemon.py` steps down along `ultra -> max -> xhigh -> high -> medium -> low` and caches the ceiling for the rest of the daemon run. Short advisory notes stay on NAS under `.autoresearch/runtime/notes/`.
 
 Only when requested, add `--final-review-only` with the confirmed launch parameters on an idle project for one advisory review simulating three CCF-A reviewers + Area Chair. It exits without submitting experiments, changing verdicts, or pushing to GitHub.
 
 ### Wave Execution
 
-Each wave executes isolated fresh-context turns:
-1. **Remote Aggregate (0 LLM tokens)**: Aggregates ALL completed `active_run_ids` on NAS.
-2. **Evidence & Independent Critic**: When `analysis` and `critic` efforts differ, a separate analyst summarizes completed runs without recommending a verdict. The independent Critic checks primary evidence, `summary` (including Per-Slice Champions, longitudinal `run_history`, and auto-expanded Reserve Pool when active frontier is exhausted), enforces Pre-Kill Fidelity before `KILL`, checks silent pre-grokking & serendipity, and records binding verdicts (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`). On `REFRAME`, daemon pauses cleanly with a Discovery Alert.
-3. **Planning & Builder**: Planning turns handle dual-channel literature mining (`lit_search.py` + native search), Reserve Pool re-evaluation (ONLY when active frontier is exhausted or a `reopen_trigger` matched), theory, and experiment design at exact profile efforts. The Builder implements the plan, calls `reopen-node` if reviving a parked candidate, pre-registers nodes via `add-node` (code-gated for Stage-B), verifies eval SHA256, dispatches via `$remote-gpu-orchestrator` **without `--watch`** within `--max-gpus`, registers `active_run_ids`, and exits cleanly.
+Each wave executes minimal isolated fresh-context turns (2–3 turns/wave instead of 4–6):
+1. **0-Token Aggregate, Auto-Ingest & Eval Lock Check**: Aggregates completed `active_run_ids`, reads `$RGO_JOB_DIR/{metrics.json,diagnostics.json}` directly into `tree.json` (detecting Silent Pre-Grokking & Serendipity), verifies eval SHA256 hashes, and builds a compact evidence packet. Unambiguous baseline-only waves fast-track directly to Step 3 with 0 Critic tokens.
+2. **Single Tiered Critic (`critic` or `critic_light`)**: Receives the 0-token evidence packet + inlined summary/mission digest (no redundant `analysis` turn, no redundant `summary`/`verify-eval` tool calls). Enforces Pre-Kill Fidelity before `KILL`, checks Per-Slice Champions & Reserve Pool, records binding verdicts (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`), and tags `[IMPL:routine]` or `[IMPL:core]`. On `REFRAME`, daemon pauses cleanly with a Discovery Alert.
+3. **Conditional Unified `strategy` + Guarded `builder`**: Runs ONE unified `strategy` turn (literature mining + Reserve Pool check + core idea/theory + experiment plan) **only** on kickoff, `PIVOT`, `strikes >= 2`, exhausted frontier, `[NEW_IDEA]`, or all-`KILL`/`PARK` waves; `DEEPEN`/`EXTEND`/`DIAGNOSE` waves go straight to `builder` (at `routine` or `core` effort) with pre-inlined idle GPUs, pre-registering nodes (`job_id == node_id`), dispatching via `$remote-gpu-orchestrator` **without `--watch`** within `--max-gpus`, and exiting cleanly.
 4. **Zero-Token Wait & Self-Healing Watchdogs**: Daemon monitors all `active_run_ids` with 0 LLM tokens:
    - Auto-drains `queued_idle` queues (`--resume-run`);
    - **Dual-Signal Stall/Hang Watchdog** (`--stall-minutes 25`, `--stall-confirm-polls 2`): detects deadlocked/hung jobs ONLY when BOTH job directory files are silent AND assigned GPU utilization stays `<= 2%` across consecutive polls, kills ONLY the stalled job, and wakes bounded self-healing Repair (`--max-repairs-per-run 2`; pass `--pause-on-failure` if you prefer read-only diagnosis + manual `--approved-repair-run <run_id>` approval);
