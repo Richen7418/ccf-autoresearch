@@ -536,7 +536,7 @@ def format_bundle_markdown(
                             it.get("published"),
                             ",".join(it.get("categories") or []),
                             it.get("url"),
-                            it.get("abstract", "")[:260],
+                            (it.get("abstract") or "")[:260],
                         )
                     )
                 elif src in ("semantic_scholar", "openalex"):
@@ -548,7 +548,7 @@ def format_bundle_markdown(
                             it.get("year") or "N/A",
                             it.get("citations", 0),
                             it.get("url") or it.get("paperId"),
-                            it.get("abstract", "")[:260],
+                            (it.get("abstract") or "")[:260],
                         )
                     )
                 elif src == "openreview":

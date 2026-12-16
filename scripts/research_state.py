@@ -547,6 +547,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         force_local=args.local,
     )
     paths = ar_paths(bridge)
+    if bridge.isfile(paths["tree"]) and not getattr(args, "force", False):
+        print(
+            "BLOCKED: Project already initialized at {} (existing {} found). "
+            "Refusing to overwrite existing solution tree & runtime state; pass --force ONLY if you intentionally want to reset.".format(
+                bridge.project_dir, paths["tree"]
+            ),
+            file=sys.stderr,
+        )
+        return 2
     repo_dir = (args.repo_dir or bridge.join("repo")).rstrip("/")
 
     for d in (
@@ -554,6 +563,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         paths["literature"],
         paths["reviews"],
         posixpath.dirname(paths["runtime"]),
+        posixpath.join(paths["root"], "runtime", "notes"),
+        posixpath.join(paths["root"], "runtime", "logs"),
         posixpath.join(repo_dir, "research"),
     ):
         bridge.mkdir_p(d)
@@ -875,10 +886,12 @@ def apply_result_to_tree(
         node["run_ids"].append(run_id)
     if commit:
         node["commit"] = commit
-    if slice_evidence:
-        node["slice_evidence"] = slice_evidence
-    if scaling_evidence:
-        node["scaling_evidence"] = scaling_evidence
+    eff_slice_ev = slice_evidence or str(diagnostics.get("slice_evidence") or "").strip()
+    eff_scaling_ev = scaling_evidence or str(diagnostics.get("scaling_evidence") or "").strip()
+    if eff_slice_ev:
+        node["slice_evidence"] = eff_slice_ev
+    if eff_scaling_ev:
+        node["scaling_evidence"] = eff_scaling_ev
     if fidelity_verified:
         node["fidelity_verified"] = True
     node["updated_at"] = now_iso()
@@ -1143,6 +1156,16 @@ def cmd_record_review(args: argparse.Namespace) -> int:
     node["approve_stage_b"] = bool(args.approve_stage_b and verdict == "DEEPEN")
     if fidelity_ok:
         node["fidelity_verified"] = True
+    if getattr(args, "slice_evidence", ""):
+        node["slice_evidence"] = args.slice_evidence.strip()
+    if getattr(args, "scaling_evidence", ""):
+        node["scaling_evidence"] = args.scaling_evidence.strip()
+    if getattr(args, "serendipity_note", ""):
+        node["serendipity_flag"] = True
+        node["serendipity_note"] = args.serendipity_note.strip()
+        node["strikes"] = 0
+    if verdict in ("DEEPEN", "REFRAME"):
+        node["strikes"] = 0
 
     evicted_from_pool = []  # type: List[str]
     if verdict == "KILL":
@@ -2034,6 +2057,14 @@ FORBIDDEN_LOCAL_PATH_PREFIXES = (
 )
 ANGLE_PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_|./ -]{0,36}>")
 TODO_PLACEHOLDER_RE = re.compile(r"\b(?:TBD|TODO|FIXME)\b", re.IGNORECASE)
+SHORT_EPOCH_NEGATION_RE = re.compile(
+    r"(?:(?:不|非|而非|勿|严禁|禁止|避免|不要|无需|并非)\s*(?:人为|提前)?\s*"
+    r"(?:截断|缩短|少跑)\s*(?:训练)?\s*(?:epoch|轮)|"
+    r"(?:不|非|而非|勿|严禁|禁止|避免|不要)\s*(?:使用|做|做提前)?\s*early[\s-]*stop\w*|"
+    r"\b(?:no|not|never|without|avoid)\s+(?:artificial\s+|premature\s+)?"
+    r"(?:truncat\w*\s+(?:training\s+)?epochs?|short\s+epochs?|early[\s-]*stop\w*))",
+    re.IGNORECASE,
+)
 SHORT_EPOCH_RE = re.compile(
     r"(?:\b[1-9]\s*epochs?\b|\b1[0-5]\s*epochs?\b|"
     r"只跑\s*\d+\s*(?:个)?\s*(?:epoch|轮)|"
@@ -2041,6 +2072,12 @@ SHORT_EPOCH_RE = re.compile(
     r"truncate\s+epochs?|short\s+epochs?|early[\s-]*stop)",
     re.IGNORECASE,
 )
+
+
+def has_affirmative_short_epoch(text: str) -> bool:
+    """Detect affirmative short-epoch truncation while ignoring explicit negations like '而非人为截断 Epoch'."""
+    stripped = SHORT_EPOCH_NEGATION_RE.sub(" ", text or "")
+    return bool(SHORT_EPOCH_RE.search(stripped))
 
 
 def _strip_yaml_comment(raw: str) -> str:
@@ -2449,7 +2486,7 @@ def validate_mission_text(
         m_split = re.search(r"stage[\s-]*b|全量标准", stage_sec, re.IGNORECASE)
         if m_split:
             stage_a_part = stage_sec[: m_split.start()]
-        if SHORT_EPOCH_RE.search(stage_a_part):
+        if has_affirmative_short_epoch(stage_a_part):
             add_yellow(
                 "body.stage_a_epochs",
                 "Stage-A 口径中检测到疑似短 Epoch / 提前截断表述，可能扼杀顿悟（grokking）或延迟相变。",
@@ -2840,6 +2877,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_init.add_argument("--eval-files", default="", help="Comma-separated eval/split files to SHA256 lock")
     sp_init.add_argument("--github-repo", default="", help="User-confirmed GitHub target repo (owner/repo, URL, or 'none')")
     sp_init.add_argument("--tracking-branch", default="research/log")
+    sp_init.add_argument("--force", action="store_true", help="Overwrite existing tree.json/spec.json if project was already initialized")
     sp_init.set_defaults(func=cmd_init)
 
     sp_ve = sub.add_parser("verify-eval", help="Verify locked eval/split file SHA256 hashes")
@@ -2898,6 +2936,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev.add_argument("--approve-stage-b", action="store_true")
     sp_rev.add_argument("--mark-milestone", action="store_true")
     sp_rev.add_argument("--fidelity-verified", action="store_true", help="Required before KILL on a Tier-1 node")
+    sp_rev.add_argument("--slice-evidence", default="", help="Record targeted error-slice evidence directly during Critic review (Stage-B Path B)")
+    sp_rev.add_argument("--scaling-evidence", default="", help="Record verified multi-scale slope evidence directly during Critic review (Stage-B Path C)")
+    sp_rev.add_argument("--serendipity-note", default="", help="Record serendipity discovery note directly during Critic review")
     sp_rev.add_argument("--park-reason", default="", help="Reason when verdict=PARK (slice_highlight|underpowered_sample|positive_mean_trend)")
     sp_rev.add_argument("--reopen-trigger", default="", help="Condition to revisit parked node later")
     sp_rev.add_argument("--park-priority", type=float, default=None, help="Priority score (1-5) for Top-5 Reserve Pool ranking")

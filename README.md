@@ -42,7 +42,7 @@ ccf-autoresearch/
 │   ├── nas_bridge.py                 # 零依赖 NAS 直挂 / SSH 透明读写桥
 │   ├── research_state.py             # 状态机、任务书校验、硬门禁与 GitHub 策展渲染
 │   ├── research_daemon.py            # 事件驱动 0-Token 外层守护进程与看门狗
-│   ├── reasoning_profiles.py         # 三档 13 阶段动态推理路由预设
+│   ├── reasoning_profiles.py         # 三档动态推理路由预设（省 Token 优化版）
 │   └── lit_search.py                 # arXiv / S2 / OpenAlex / OpenReview / GitHub 检索工具
 └── examples/
     └── cluster.example.json          # GPU 集群与 NAS 配置示例（无隐私信息）

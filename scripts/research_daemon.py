@@ -413,10 +413,10 @@ def auto_ingest_completed_runs(
     args: argparse.Namespace,
     completed_runs: List[Dict[str, Any]],
     active_node_ids: List[str],
-) -> Tuple[List[str], str]:
+) -> Tuple[List[str], str, bool]:
     """Zero-token deterministic Python ingester: reads NAS metrics.json/diagnostics.json, updates tree.json & builds compact evidence packet."""
     if not completed_runs:
-        return [], "(no completed runs this wave)"
+        return [], "(no completed runs this wave)", False
 
     tree = bridge.read_json(paths["tree"])
     nodes = tree.get("nodes", {}) or {}
@@ -435,124 +435,160 @@ def auto_ingest_completed_runs(
     ingested_ids = []  # type: List[str]
     evidence_lines = []  # type: List[str]
     any_updated = False
+    has_unmatched = False
 
-    for r in completed_runs:
+    # Process failed/partial runs BEFORE clean `done` runs so a stale killed job from an earlier repaired run
+    # can NEVER overwrite a replacement run's completed metrics!
+    ordered_runs = sorted(
+        completed_runs,
+        key=lambda item: 1 if str(item.get("outcome") or "done") == "done" else 0,
+    )
+
+    for r in ordered_runs:
         rid = str(r.get("run_id") or "")
         outcome = str(r.get("outcome") or "done")
         if not rid:
             continue
-        matched_any_job = False
-        if not args.dry_run:
-            st_args = ["status", "--run-id", rid, "--format", "json"]
-            if args.server:
-                st_args.extend(["--server", args.server])
+        if args.dry_run:
+            has_unmatched = True
+            evidence_lines.append("- [DRY-RUN] Run `{}` (outcome={})".format(rid, outcome))
+            continue
+
+        st_args = ["status", "--run-id", rid, "--format", "json"]
+        if args.server:
+            st_args.extend(["--server", args.server])
+        try:
+            st_res = run_rgo(rgo_script, st_args, config_path=args.config, timeout=45)
+            data = parse_json_safe(st_res.stdout) if st_res.returncode == 0 else {}
+        except Exception:
+            data = {}
+        manifest = data.get("manifest", {}) or {}
+        statuses = data.get("statuses", {}) or {}
+        jobs = manifest.get("jobs", []) or []
+
+        if not jobs:
+            has_unmatched = True
+            evidence_lines.append(
+                "- [MANUAL-CHECK NEEDED] Run `{}` (outcome={}) had no inspectable jobs in manifest. Aggregate excerpt:\n{}".format(
+                    rid, outcome, str(r.get("summary", ""))[:1200]
+                )
+            )
+            continue
+
+        for j in jobs:
+            jid = str(j.get("job_id") or "")
+            job_dir = str(j.get("job_dir") or posixpath.join(str(data.get("run_dir") or ""), "jobs", jid))
+            if bridge_nas_root and known_nas_roots:
+                job_dir = remap_nas_path(job_dir, bridge_nas_root, known_nas_roots)
+            m_path = posixpath.join(job_dir, "metrics.json")
+            d_path = posixpath.join(job_dir, "diagnostics.json")
+            metrics = {}  # type: Dict[str, Any]
+            diagnostics = {}  # type: Dict[str, Any]
             try:
-                st_res = run_rgo(rgo_script, st_args, config_path=args.config, timeout=45)
-                data = parse_json_safe(st_res.stdout) if st_res.returncode == 0 else {}
+                metrics = bridge.read_json(m_path, default={}) or {}
             except Exception:
-                data = {}
-            manifest = data.get("manifest", {}) or {}
-            statuses = data.get("statuses", {}) or {}
-            jobs = manifest.get("jobs", []) or []
-            for j in jobs:
-                jid = str(j.get("job_id") or "")
-                job_dir = str(j.get("job_dir") or posixpath.join(str(data.get("run_dir") or ""), "jobs", jid))
-                if bridge_nas_root and known_nas_roots:
-                    job_dir = remap_nas_path(job_dir, bridge_nas_root, known_nas_roots)
-                m_path = posixpath.join(job_dir, "metrics.json")
-                d_path = posixpath.join(job_dir, "diagnostics.json")
-                metrics = {}  # type: Dict[str, Any]
-                diagnostics = {}  # type: Dict[str, Any]
-                try:
-                    if bridge.isfile(m_path):
-                        metrics = bridge.read_json(m_path, default={}) or {}
-                except Exception:
-                    metrics = {}
-                try:
-                    if bridge.isfile(d_path):
-                        diagnostics = bridge.read_json(d_path, default={}) or {}
-                except Exception:
-                    diagnostics = {}
+                metrics = {}
+            try:
+                diagnostics = bridge.read_json(d_path, default={}) or {}
+            except Exception:
+                diagnostics = {}
 
-                target_nid = ""
-                if jid in nodes:
-                    target_nid = jid
-                elif str(metrics.get("node_id") or "") in nodes:
-                    target_nid = str(metrics["node_id"])
-                elif len(jobs) == 1 and len(active_node_ids) == 1 and active_node_ids[0] in nodes:
-                    target_nid = active_node_ids[0]
+            target_nid = ""
+            if jid in nodes:
+                target_nid = jid
+            elif str(metrics.get("node_id") or "") in nodes:
+                target_nid = str(metrics["node_id"])
+            elif len(jobs) == 1 and len(active_node_ids) == 1 and active_node_ids[0] in nodes:
+                target_nid = active_node_ids[0]
 
-                if not target_nid:
-                    continue
-                matched_any_job = True
-                jstate = str((statuses.get(jid) or {}).get("state") or ("done" if outcome == "done" else "failed"))
-                rec_status = "completed" if (jstate == "done" and bool(metrics)) else "crash"
-                already = rid in (nodes[target_nid].get("run_ids") or [])
-                if not already:
-                    rec = apply_result_to_tree(
-                        bridge=bridge,
-                        paths=paths,
-                        spec=spec,
-                        tree=tree,
-                        node_id=target_nid,
-                        status=rec_status,
-                        metrics=metrics,
-                        diagnostics=diagnostics,
-                        run_id=rid,
-                        note="0-token auto-ingest ({}/{})".format(outcome, jstate),
-                        render_docs=False,
-                    )
-                    any_updated = True
-                else:
-                    n_cur = nodes[target_nid]
-                    pk = spec.get("primary_metric", "primary_metric")
-                    rec = {
-                        "node_id": target_nid,
-                        "status": n_cur.get("status"),
-                        "primary_metric": (n_cur.get("metrics") or {}).get(pk),
-                        "delta_vs_baseline": (n_cur.get("run_history") or [{}])[-1].get("delta_vs_baseline"),
-                        "unconverged_or_grokking_flag": n_cur.get("unconverged_or_grokking_flag", False),
-                        "unconverged_reasons": n_cur.get("unconverged_reasons", []),
-                        "serendipity_flag": n_cur.get("serendipity_flag", False),
-                        "serendipity_note": n_cur.get("serendipity_note", ""),
-                    }
-                if target_nid not in ingested_ids:
-                    ingested_ids.append(target_nid)
-                grad_norm = diagnostics.get("target_module_grad_norm")
-                slices = diagnostics.get("slice_metrics") or {}
+            if not target_nid:
+                has_unmatched = True
                 evidence_lines.append(
-                    "- [AUTO-INGESTED] Node `{nid}` (run=`{rid}`, job=`{jid}`, state=`{st}`): "
-                    "metric=`{val}` delta=`{delta}` ep=`{ep}` best_ep=`{bep}` | "
-                    "grok/unconv=`{grok}` {greasons} | serendipity=`{ser}` {snote} | "
-                    "grad_norm=`{gn}` | slices=`{sl}` | dir=`{jdir}`".format(
-                        nid=target_nid,
-                        rid=rid,
-                        jid=jid,
-                        st=rec["status"],
-                        val=rec["primary_metric"],
-                        delta=rec["delta_vs_baseline"],
-                        ep=metrics.get("epochs_completed", "-"),
-                        bep=metrics.get("best_epoch", "-"),
-                        grok=rec["unconverged_or_grokking_flag"],
-                        greasons=";".join(rec.get("unconverged_reasons") or [])[:160],
-                        ser=rec["serendipity_flag"],
-                        snote=(rec.get("serendipity_note") or "")[:120],
-                        gn=grad_norm if grad_norm is not None else "-",
-                        sl=json.dumps(slices, ensure_ascii=False)[:180] if slices else "{}",
-                        jdir=job_dir,
+                    "- [MANUAL-CHECK NEEDED] Run `{rid}` job `{jid}` (outcome={out}, dir=`{jdir}`) did not match any node_id in tree.json. "
+                    "Aggregate excerpt: {agg}".format(
+                        rid=rid, jid=jid, out=outcome, jdir=job_dir, agg=str(r.get("summary", ""))[:600]
                     )
                 )
-        if not matched_any_job:
+                continue
+
+            jstate = str((statuses.get(jid) or {}).get("state") or ("done" if outcome == "done" else "failed"))
+            rec_status = "completed" if (jstate == "done" and bool(metrics)) else "crash"
+            n_existing = nodes[target_nid]
+
+            # Never let a stale killed/failed job with empty metrics (e.g. from partial_done_after_repair)
+            # overwrite a node that already has completed metrics!
+            if (
+                rec_status == "crash"
+                and not metrics
+                and n_existing.get("status") in ("completed", "keep", "milestone")
+                and bool(n_existing.get("metrics"))
+            ):
+                evidence_lines.append(
+                    "- [SUPERSEDED-BY-REPAIR] Node `{nid}` old failed/killed job `{jid}` in run `{rid}` skipped (preserved completed metrics).".format(
+                        nid=target_nid, jid=jid, rid=rid
+                    )
+                )
+                continue
+
+            already = rid in (n_existing.get("run_ids") or [])
+            if not already:
+                rec = apply_result_to_tree(
+                    bridge=bridge,
+                    paths=paths,
+                    spec=spec,
+                    tree=tree,
+                    node_id=target_nid,
+                    status=rec_status,
+                    metrics=metrics,
+                    diagnostics=diagnostics,
+                    run_id=rid,
+                    note="0-token auto-ingest ({}/{})".format(outcome, jstate),
+                    render_docs=False,
+                )
+                any_updated = True
+            else:
+                pk = spec.get("primary_metric", "primary_metric")
+                rec = {
+                    "node_id": target_nid,
+                    "status": n_existing.get("status"),
+                    "primary_metric": (n_existing.get("metrics") or {}).get(pk),
+                    "delta_vs_baseline": (n_existing.get("run_history") or [{}])[-1].get("delta_vs_baseline"),
+                    "unconverged_or_grokking_flag": n_existing.get("unconverged_or_grokking_flag", False),
+                    "unconverged_reasons": n_existing.get("unconverged_reasons", []),
+                    "serendipity_flag": n_existing.get("serendipity_flag", False),
+                    "serendipity_note": n_existing.get("serendipity_note", ""),
+                }
+            if target_nid not in ingested_ids:
+                ingested_ids.append(target_nid)
+            grad_norm = diagnostics.get("target_module_grad_norm")
+            slices = diagnostics.get("slice_metrics") or {}
             evidence_lines.append(
-                "- [MANUAL-CHECK NEEDED] Run `{}` (outcome={}) could not be 1-to-1 auto-matched to a tree node. Aggregate excerpt:\n{}".format(
-                    rid, outcome, str(r.get("summary", ""))[:1200]
+                "- [AUTO-INGESTED] Node `{nid}` (run=`{rid}`, job=`{jid}`, state=`{st}`): "
+                "metric=`{val}` delta=`{delta}` ep=`{ep}` best_ep=`{bep}` | "
+                "grok/unconv=`{grok}` {greasons} | serendipity=`{ser}` {snote} | "
+                "grad_norm=`{gn}` | slices=`{sl}` | dir=`{jdir}`".format(
+                    nid=target_nid,
+                    rid=rid,
+                    jid=jid,
+                    st=rec["status"],
+                    val=rec["primary_metric"],
+                    delta=rec["delta_vs_baseline"],
+                    ep=metrics.get("epochs_completed", "-"),
+                    bep=metrics.get("best_epoch", "-"),
+                    grok=rec["unconverged_or_grokking_flag"],
+                    greasons=";".join(rec.get("unconverged_reasons") or [])[:160],
+                    ser=rec["serendipity_flag"],
+                    snote=(rec.get("serendipity_note") or "")[:120],
+                    gn=grad_norm if grad_norm is not None else "-",
+                    sl=json.dumps(slices, ensure_ascii=False)[:180] if slices else "{}",
+                    jdir=job_dir,
                 )
             )
 
     if any_updated and not args.dry_run:
         render_all_docs(bridge, spec, tree)
 
-    return ingested_ids, "\n".join(evidence_lines)[:4800]
+    return ingested_ids, "\n".join(evidence_lines)[:4800], has_unmatched
 
 
 def fetch_idle_gpu_snapshot(rgo_script: str, args: argparse.Namespace) -> str:
@@ -626,6 +662,7 @@ def build_critic_prompt(
         "   - **Problem-Focused Novelty**: Judge novelty primarily by whether the target problem/bottleneck is solved.\n"
         "3. Record binding verdict(s) (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`) via:\n"
         "   `python3 {state_script} record-review {state_flags} --wave {wave} --node-id <id> --verdict <V> ...`\n"
+        "   (pass `--slice-evidence`, `--scaling-evidence`, or `--serendipity-note` directly on `record-review` when authorizing Stage-B Paths B/C or Serendipity!).\n"
         "   **IMPORTANT**: Include `[IMPL:routine]` (for checkpoint EXTEND, config/hyperparam bracket, multi-seed scaling) "
         "OR `[IMPL:core]` (for new loss/architecture/mechanism code) inside `--directive`, and prefix with `[NEW_IDEA]` "
         "ONLY if a brand-new hypothesis/theory turn is truly required! Optionally append 1 concise `append-journal` calibration note.\n"
@@ -902,7 +939,7 @@ def evaluate_status_payload(
 
 NAN_LINE_RE = re.compile(
     r"((?:\b|\w_)loss\b[^a-zA-Z0-9\n]{0,8}\b(nan|inf|-inf)\b|"
-    r"\b(loss\s+is\s+nan|nan\s+loss|inf\s+loss|nan\s+detected|grad(?:\w*|\s+norm)\s+(?:is\s+|=\s*|:\s*)nan)\b)",
+    r"\b(loss\s+is\s+nan|nan\s+loss|inf\s+loss|nan\s+detected|grad(?:\w*|\s+norm)\s*(?:is\s+|=\s*|:\s*)(?:nan|inf|-inf))\b)",
     re.IGNORECASE,
 )
 
@@ -1239,11 +1276,23 @@ def count_active_gpus_across_runs(
                 for j in ((data.get("manifest") or {}).get("jobs") or [])
                 if j.get("job_id")
             }
+            counted = set()
             for jid, st in statuses.items():
                 if st.get("state") == "running":
+                    counted.add(jid)
                     gpus = st.get("gpus")
                     if gpus is None:
                         gpus = (manifest_jobs.get(jid) or {}).get("gpus")
+                    if isinstance(gpus, list):
+                        total += len(gpus)
+                    elif isinstance(gpus, int) and gpus > 0:
+                        total += gpus
+                    else:
+                        total += 1
+            # Also count freshly dispatched manifest jobs whose status.json has not yet appeared on NAS
+            for jid, jm in manifest_jobs.items():
+                if jid not in statuses and jid not in counted:
+                    gpus = jm.get("gpus")
                     if isinstance(gpus, list):
                         total += len(gpus)
                     elif isinstance(gpus, int) and gpus > 0:
@@ -1586,6 +1635,8 @@ def main() -> int:
             "notes",
             "wave-{:03d}-{}-{}.md".format(number, role, uuid.uuid4().hex[:12]),
         )
+        if not args.dry_run:
+            bridge.mkdir_p(posixpath.dirname(path))
         prompt = advisory_prompt(
             stages, rt_paths, args.project_dir, number, args.max_gpus,
             previous, path, runs,
@@ -1944,8 +1995,9 @@ def main() -> int:
         next_wave = wave + 1
         ingested_node_ids = []  # type: List[str]
         evidence_packet = ""
+        has_unmatched = False
         if completed_runs:
-            ingested_node_ids, evidence_packet = auto_ingest_completed_runs(
+            ingested_node_ids, evidence_packet, has_unmatched = auto_ingest_completed_runs(
                 bridge, paths, spec, rgo_script, args, completed_runs, active_node_ids
             )
             if ingested_node_ids:
@@ -1961,17 +2013,19 @@ def main() -> int:
             and not n.get("critic_verdict")
             for n in tree.get("nodes", {}).values()
         )
-        # 0-Token Baseline Fast-Track: if ONLY baseline node(s) completed cleanly with valid primary metric
-        # and no non-baseline nodes await review, skip heavyweight Critic LLM turn completely!
+        # 0-Token Baseline Fast-Track: ONLY when a single Stage-A baseline node completed cleanly with valid
+        # primary metric, ZERO unmatched jobs exist, and NO non-baseline nodes await review!
         nodes_map = tree.get("nodes", {}) or {}
         pk = spec.get("primary_metric", "primary_metric")
         baseline_fast_track = (
             bool(completed_runs)
-            and bool(ingested_node_ids)
+            and not has_unmatched
+            and len(ingested_node_ids) == 1
             and not has_unreviewed_result
             and not already_reviewed_wave
             and all(
                 nodes_map.get(nid, {}).get("is_baseline")
+                and nodes_map.get(nid, {}).get("stage") == "A"
                 and nodes_map.get(nid, {}).get("status") == "completed"
                 and (nodes_map.get(nid, {}).get("metrics") or {}).get(pk, (nodes_map.get(nid, {}).get("metrics") or {}).get("primary_metric")) is not None
                 for nid in ingested_node_ids
@@ -2073,7 +2127,9 @@ def main() -> int:
                         return rc
                     plans.append(path)
                     strategy_note = note
-            stage = builder_stage(strategy_note, wave_reviews)
+            # If `strategy` ran this wave, determine Builder tier strictly from `strategy_note` (default `core`)
+            # rather than inheriting a stale `[IMPL:routine]` tag from another node's Critic directive.
+            stage = builder_stage(strategy_note, None if groups else wave_reviews)
 
         # Keep dispatch in the existing guarded Builder only.
         log_line("Launching isolated BUILDER turn (Wave {:03d}, stage={})...".format(next_wave, stage))

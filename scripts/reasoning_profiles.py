@@ -244,12 +244,20 @@ def advisory_prompt(
         ),
     }
 
-    context_blocks = []
-    if mission_digest:
-        context_blocks.append("### Inlined Mission Digest (full charter at `{project}/.autoresearch/mission.md`)\n" + mission_digest)
-    if summary_text:
-        context_blocks.append("### Inlined NAS Tree & Reserve Pool Summary (0-token pre-fetched; no need to re-run `summary`)\n" + summary_text)
-    inlined = ("\n\n" + "\n\n".join(context_blocks) + "\n") if context_blocks else ""
+    mission_block = (
+        "\n\n### Inlined Mission Digest (full charter at `{}/.autoresearch/mission.md`)\n{}".format(
+            project, mission_digest
+        )
+        if mission_digest
+        else ""
+    )
+    summary_block = (
+        "\n\n### Inlined NAS Tree & Reserve Pool Summary (0-token pre-fetched; no need to re-run `summary`)\n{}".format(
+            summary_text
+        )
+        if summary_text
+        else ""
+    )
 
     stage_body = "\n".join(tasks[s] for s in stages if s in tasks)
     return (
@@ -257,8 +265,8 @@ def advisory_prompt(
         "Hard GPU limit: {limit}. No edits to repo source code, tree verdicts, or GPU dispatch/pushes. "
         "Only save the requested concise note (and for `strategy`, NAS literature cache/cards). "
         "Prior notes: {notes}."
-        + inlined
-        + "\n"
+        "{mission_block}"
+        "{summary_block}\n\n"
         + stage_body
         + "\nWrite one concise UTF-8 note (up to 650 words) to NAS at `{dest}` (if running from Mac without "
           "NAS mounted directly, output ONLY the concise note as your final response and the daemon will "
@@ -268,6 +276,8 @@ def advisory_prompt(
         wave=wave,
         limit=max_gpus,
         notes=", ".join(notes) or "(none)",
+        mission_block=mission_block,
+        summary_block=summary_block,
         dest=destination,
         run_ids=", ".join(r.get("run_id", "") for r in runs),
         **rt
