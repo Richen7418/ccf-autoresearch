@@ -1,4 +1,4 @@
-# ccf-autoresearch
+# ccf-autoresearch (`v1.0.1`)
 
 **CCF-A 顶会级自主科研迭代 Skill（CV / Multimodal / ML Algorithms）**  
 *An event-driven, zero-token-wait autonomous research skill for Codex CLI targeting CCF-A venues (CVPR, ICCV, ECCV, NeurIPS, ICML, ICLR, AAAI, TPAMI, ACM MM).*
@@ -22,7 +22,8 @@
 - **三档 0-Token 预打包 + 动态推理路由（`--profile`）**：
   - 🟢 `economy`（省钱档） / 🔵 `balanced`（均衡档） / 🟣 `research-max`（科研旗舰档）；
   - 全档位已消除冗余 `analysis` 与独立 `design` 回合，合并 `explore + idea` 为单一 `strategy` 回合，引入 **0-Token Python 自动录入证据包 + 纯 Baseline 0-Token 快通 + 分级 `critic_light`**，单波冷启动次数压缩至 2–3 次（节省 50%–75% Token），且通宵无人值守默认标准 `service_tier`（省去 33%–50% 加速溢价），含会话级缓存的 `ultra -> max -> xhigh -> high -> medium -> low` 自动降级阶梯。
-- **零 Token 自治看门狗与自愈**：双信号卡死检测（日志静默 + GPU 利用率 ≤ 2% 连续确认）、Silent NaN/Inf 熔断、排队自动续排退避、Codex 超时自动重试、评测文件 SHA256 与 GPU 配额事后硬熔断。
+- **零 Token 自治看门狗与分级故障守卫**：双信号卡死检测（日志静默 + GPU 利用率 ≤ 2% 连续确认）、Silent NaN/Inf 熔断、排队自动续排退避、Codex 超时自动重试、评测文件 SHA256 与 GPU 配额事后硬熔断；自动修复严格限定于已验证的 Stage-A 普通工程故障（跨替换 `run_id` 仍按节点计次，默认上限 2 次），OOM、评测/数据泄漏风险、Stage-B 故障、数值发散与卡死均先做只读诊断并暂停等人审批。
+- **零 Token 邮件自提醒 + 可选 Mac 桌面提醒（`v1.0.1` 新增）**：控制节点内置纯标准库 SMTP 自提醒（`scripts/notify_email.py`，支持 QQ 邮箱 SSL 465 / 通用 SMTP），合盖休眠或外出时也能手机秒收需人工确认、异常中断、到达预算与正常收工汇总邮件；可选叠加 macOS 本地桌面弹窗守护（`scripts/attention_mac.py`）。
 - **GitHub 策展同步（不污染 `main`）**：通过 NAS 临时 `git worktree` 自动把 `TREE.md`（Mermaid 方案树）、`PROTOCOL.md`、`EXPERIMENTS.md`、`DECISIONS.md` 同步到专用分支 `research/log`。
 
 ---
@@ -31,9 +32,10 @@
 
 ```text
 ccf-autoresearch/
-├── SKILL.md                          # Skill 入口路由与 8 条硬不变量
+├── SKILL.md                          # Skill 入口路由与 9 条硬不变量
 ├── references/
 │   ├── mission-template.md           # 结构化任务书模板（YAML Frontmatter + 中文分段）
+│   ├── attention.md                  # 零 Token 邮件自提醒与可选 Mac 桌面提醒规范
 │   ├── exploration-ccfa.md           # 探索分层、协同机制对、缩放漏斗与保留池规范
 │   ├── literature-crossdomain.md     # 跨领域类比检索、问题导向查新与灵感卡片规范
 │   ├── analysis-cv-ml.md             # CV/多模态/ML 诊断切片、预顿悟与意外发现契约
@@ -41,9 +43,14 @@ ccf-autoresearch/
 ├── scripts/
 │   ├── nas_bridge.py                 # 零依赖 NAS 直挂 / SSH 透明读写桥
 │   ├── research_state.py             # 状态机、任务书校验、硬门禁与 GitHub 策展渲染
-│   ├── research_daemon.py            # 事件驱动 0-Token 外层守护进程与看门狗
+│   ├── research_daemon.py            # 事件驱动 0-Token 外层守护进程、看门狗与邮件钩子
 │   ├── reasoning_profiles.py         # 三档动态推理路由预设（省 Token 优化版）
-│   └── lit_search.py                 # arXiv / S2 / OpenAlex / OpenReview / GitHub 检索工具
+│   ├── lit_search.py                 # arXiv / S2 / OpenAlex / OpenReview / GitHub 检索工具
+│   ├── notify_email.py               # 零依赖 QQ 邮箱 / SMTP 自提醒与事件去重工具
+│   ├── check_attention.py            # 只读守护状态快照分类器（0 Token）
+│   └── attention_mac.py              # 可选 macOS 本地 launchd 决策提醒守护
+├── tests/
+│   └── test_decision_guards.py       # 故障守卫、邮件脱敏去重与提醒兼容性单测
 └── examples/
     └── cluster.example.json          # GPU 集群与 NAS 配置示例（无隐私信息）
 ```
@@ -78,6 +85,26 @@ export CCF_AR_CONTROL_SERVER="gpu-ctrl"
 ```bash
 export RGO_PROXY_URL="http://127.0.0.1:7890"
 ```
+
+*(可选)* 如需开启**零 Token 邮件自提醒**（推荐在 Linux 控制节点配置，电脑合盖休眠也能手机秒收提醒），在控制节点创建仅自己可读的 `~/.config/ccf-autoresearch/email.env`（**绝对不要放进任何 Git 仓库**）：
+
+```bash
+mkdir -p ~/.config/ccf-autoresearch && chmod 700 ~/.config/ccf-autoresearch
+cat > ~/.config/ccf-autoresearch/email.env <<'EOF'
+CCF_AR_SMTP_HOST=smtp.qq.com
+CCF_AR_SMTP_PORT=465
+CCF_AR_SMTP_USER=your_qq@qq.com
+CCF_AR_SMTP_PASS=your_16char_smtp_auth_code
+CCF_AR_NOTIFY_TO=your_qq@qq.com
+EOF
+chmod 600 ~/.config/ccf-autoresearch/email.env
+
+# 检查配置（不打印密钥）并发送一封自提醒测试邮件：
+python3 ~/.codex/skills/ccf-autoresearch/scripts/notify_email.py --check
+python3 ~/.codex/skills/ccf-autoresearch/scripts/notify_email.py --test
+```
+
+*(配置完成后 `research_daemon.py` 会自动启用邮件自提醒，默认覆盖 `needs_confirmation,unexpected_stop,finished,deadline` 四类事件；单次运行可用 `--no-email-notify` 关闭或 `--email-events` 过滤。QQ 邮箱需在网页版「设置 → 账号与安全」开启 IMAP/SMTP 服务并使用 16 位授权码而非登录密码。)*
 
 ---
 
@@ -150,6 +177,15 @@ python3 ~/.codex/skills/ccf-autoresearch/scripts/research_daemon.py \
 | 首次工程 Debug / OOM / NaN 初修 (`debug`) | Low | Medium | Medium |
 | 最终模拟多审稿人评审 (`final`，仅 `--final-review-only`) | High | XHigh | **Ultra** |
 | GPU 监控、指标聚合、证据打包、`verify-eval`、纯 Baseline 首跑快通 | **0 Token** | **0 Token** | **0 Token** |
+
+---
+
+## 更新日志 / Changelog
+
+### `v1.0.1`
+- **零 Token 邮件自提醒 (`scripts/notify_email.py`)**：新增零第三方依赖的 SMTP/QQ 邮箱自提醒（支持 SSL 465 / STARTTLS 587），接入 `research_daemon.py` 全部暂停、安全拦截、`REFRAME` 发现、异常中断、到达预算与正常收工出口，带 `event_id` 去重、密码脱敏与 `--check` / `--test` / `--watch` 模式。
+- **可选 macOS 决策提醒 (`scripts/check_attention.py`, `scripts/attention_mac.py`, `references/attention.md`)**：支持零 Token 只读 SSH 状态检查与本地桌面弹窗补充，且与邮件日志完全隔离互不干扰。
+- **分级 Stage-A 故障修复守卫**：收紧自动修复白名单，自动区分普通工程故障与 OOM/评测泄漏/Stage-B/卡死/发散等高风险故障，并跨替换 `run_id` 按节点累计修复上限；新增单元测试 `tests/test_decision_guards.py`。
 
 ---
 

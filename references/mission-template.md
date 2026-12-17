@@ -80,4 +80,4 @@ service_tier: ""
   - `balanced`（🔵 均衡档：战略探索+Idea/关键 Critic/终审 `XHigh`，轻量复核/核心实现 `High`，常规码/Debug `Medium`）
   - `research-max`（🟣 科研旗舰档：战略探索+Idea/终审 **`Ultra`**，关键 Critic **`Max`**，轻量复核/核心实现 `High`，常规码/Debug `Medium`）
 - **模型与加速（可选）**：默认 `model: gpt-6.3-astra`（若需继承控制节点 `~/.codex/config.toml` 的默认模型可填 `""`）；通宵挂机默认标准档 `service_tier: ""`（省 33%–50% 成本，仅交互调试需要加速时设 `priority`）
-- **看门狗与故障模式（可选）**：默认 `--stall-minutes 25 --nan-kill-lines 5` 且自动限次自愈（最多 2 次）；若希望失败后只做只读诊断并暂停等人审批，启动时加 `--pause-on-failure`
+- **看门狗与故障模式（可选）**：默认 `--stall-minutes 25 --nan-kill-lines 5`。已授权无人值守时，Stage A 的普通工程故障默认自动修复，同一节点更换运行编号后仍累计，默认最多 2 次。显存不足、数据或评测风险、未知错误、数值发散、进程失联或卡死、Stage B 故障均暂停复核。如需所有失败都只读诊断，加 `--pause-on-failure`。

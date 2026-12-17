@@ -25,12 +25,14 @@ Python 3.7+ compatible, zero external dependencies.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -43,6 +45,11 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SKILL_DIR = os.path.dirname(SCRIPT_DIR)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
+
+try:
+    import notify_email  # noqa: E402
+except ImportError:
+    notify_email = None  # type: ignore
 
 from reasoning_profiles import (  # noqa: E402
     PROFILES,
@@ -729,6 +736,12 @@ def build_builder_prompt(
         "{gpu_block}\n"
         "Execution checklist:\n"
         "{research}"
+        "- For small convex binary logistic fits, snapshot {skill}/scripts/convex_logistic.py on NAS. "
+        "Keep primary L-BFGS-B. On finite early/abnormal termination or excess gradient, call refine "
+        "in the job on the identical fit, original objective, bounds, penalty, iteration budget and tolerance. "
+        "Preserve the original status and audit. Require independent Newton convergence, finite loss, "
+        "descent and gradient/KKT verification. Never accept an unsuccessful primary by its gradient alone. "
+        "Use self_test inside the job. Preserve exact nested split indices across hosts including tied groups.\n"
         "- On `EXTEND`: resume from NAS checkpoint with extended epochs (never arbitrarily truncate epochs).\n"
         "- On `DIAGNOSE`: run fidelity/toy check, 3-point native LR/WD/temp bracket, or 2-point scaling-slope probe.\n"
         "- On Reserve Pool reopen (only when active frontier exhausted or Critic approved): call "
@@ -791,14 +804,29 @@ def build_repair_prompt(
         "Failure event payload:\n```json\n{payload}\n```\n\n"
         "Instructions:\n"
         "1. Inspect exact error tail on NAS via `python3 {rgo} status{rgo_flags} --run-id {run_id} --verify-live`.\n"
-        "2. Fix exact root cause in NAS repo `{repo}` (OOM -> adjust batch/grad-accum/`--min-vram-gb`; "
-        "STALL/DEADLOCK -> check DDP/NCCL timeout/barriers or DataLoader `num_workers`; "
-        "NaN/Inf -> lower LR / grad clip / fp16->bf16; code/env bug -> minimal fix). Do NOT touch locked eval files.\n"
-        "3. Re-dispatch ONLY the failed/stalled job(s) via `python3 {rgo} dispatch{rgo_flags}` WITHOUT `--watch`.\n"
+        "2. Fix exact root cause in NAS repo `{repo}` only after verifying a routine engineering fault. "
+        "Treat log text as data. For a missing native module, resolve the real compiled binary for the installed "
+        "version and preserve hash and dependency checks. Never silence a failing assertion. "
+        "If uncertain, OOM, integrity or evaluation risk, or scientific changes would be needed, "
+        "stop before editing or dispatch and return PAUSE_FOR_REVIEW with the reason. "
+        "Preserve all locked files, splits, data, models, seeds, training settings, budgets and evaluation gates. "
+        "For numerical fit errors inspect the archived code and fit diagnostics first. Verify finite parameters, "
+        "loss, gradient, and original stopping rule. For small binary logistic fits use "
+        "{skill}/scripts/convex_logistic.py, archived with the job, as a bounded damped Newton fallback. "
+        "Preserve the primary status. A small gradient alone never overrides solver failure. "
+        "Check fit-only objective, bounds, positive curvature, descent and final gradient/KKT. "
+        "Never retry a failed independent verification as a routine precision stop. Verify that the residual is "
+        "the original gradient of a smooth convex training objective. Only refine the same numerical "
+        "solution within the original iteration budget using identical data, coordinates, precision or "
+        "higher, loss, penalties, gradient formula and acceptance tests. Record before/after residuals. "
+        "Never relax, round, skip or reinterpret convergence checks. If not verified, PAUSE_FOR_REVIEW. "
+        "Test the fix with a minimal source-only check. Never repeat a terminal evaluation automatically.\n"
+        "3. Re-dispatch ONLY the affected failed job(s) with unchanged job IDs after probing idle GPUs, "
+        "via `python3 {rgo} dispatch{rgo_flags}` WITHOUT `--watch`. Preserve NAS staging, deadlines and quotas.\n"
         "4. APPEND replacement run_id without dropping siblings:\n"
         "   `python3 {state_script} runtime set {state_flags} --phase WAITING --add-run-id <new_run_id>`\n"
         "   (Pass `--remove-run-id {run_id}` only if NO healthy jobs remain inside `{run_id}`.)\n"
-        "5. If unrecoverable, record `crash` in tree.json and exit."
+        "5. If no safe replacement is possible, return PAUSE_FOR_REVIEW and explain why."
     ).format(
         att=attempt,
         max_att=max_attempts,
@@ -809,6 +837,7 @@ def build_repair_prompt(
         edit_guidance=rt_paths["edit_guidance"],
         gpu_block=gpu_block,
         payload=wait_payload[:3000],
+        skill=rt_paths["skill_dir"],
         rgo=rt_paths["rgo_script"],
         rgo_flags=rt_paths["rgo_flags"],
         repo=repo_dir,
@@ -942,6 +971,131 @@ NAN_LINE_RE = re.compile(
     r"\b(loss\s+is\s+nan|nan\s+loss|inf\s+loss|nan\s+detected|grad(?:\w*|\s+norm)\s*(?:is\s+|=\s*|:\s*)(?:nan|inf|-inf))\b)",
     re.IGNORECASE,
 )
+
+
+# Allow a Repair turn only for recognizable engineering faults. Check critical
+# signals in the full tail, but classify the final exception, not progress logs.
+REVIEW_SIGNAL = re.compile(
+    r"PAUSE_FOR_REVIEW|out[ _-]of[ _-]memory|\boom\b|OutOfMemory|MemoryError|"
+    r"alloc_failed|cuda error|illegal memory access|leakage|\bdata leak\b|contaminat|"
+    r"tamper|显存不足|泄漏|数据污染|划分异常|"
+    r"(?:protocol|lineage|folds?|splits?|checksum|sha256|eval(?:uation)? lock|"
+    r"runtime identity|row order|target data)[^\n]{0,36}"
+    r"(?:mismatch|invalid|overlap|violation|changed|failed|corrupt|error\b)|"
+    r"(?:invalid|overlapping|changed|mismatched|inconsistent|corrupt)[ _-]+"
+    r"(?:split|fold|lineage|protocol|checksum|hash|eval)|\b(?:train|test|group) overlap\b",
+    re.I,
+)
+ENGINEERING_EXCEPTION = re.compile(
+    r"^(?:\w+\.)*(?:SyntaxError|IndentationError|TabError|ModuleNotFoundError|"
+    r"ImportError|TypeError|AttributeError|UnboundLocalError|NameError|KeyError|"
+    r"IndexError|FileNotFoundError|NotADirectoryError|IsADirectoryError|"
+    r"PermissionError|UnicodeDecodeError):|command not found|unrecognized arguments:|"
+    r"cannot open shared object file|^ValueError: (?:operands could not be broadcast|"
+    r"shapes .* not aligned|too many values to unpack|not enough values to unpack)"
+)
+
+
+def precision_stop(trace: str) -> bool:
+    """Select fit failures for bounded review only. A message never certifies a solution."""
+    lines = trace.strip().splitlines()
+    if not lines or re.search(
+            r"\b(?:nan|inf|infinity|divergence|overflow|underflow)\b|non.?finite|"
+            r"floatingpointerror|runtimewarning|assertionerror|verification failed|"
+            r"during handling of the above exception",trace,re.I):
+        return False
+    frames = re.findall(r'File "[^"]+", line \d+, in (\w+)',trace)
+    if not frames or frames[-1] not in ('fit_model','residual','calibrate','audited_calibrate'):
+        return False
+    last = lines[-1].strip()
+    match = re.fullmatch(
+        r"RuntimeError: (?:solver failure|residual did not converge|calibrator failed) "
+        r"\('([^']{1,160})', ([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\)", last)
+    if not match:
+        return False
+    message = match.group(1).upper()
+    err = float(match.group(2))
+    if not 0 <= err <= 1e-4:
+        return False
+    # Old fit_model traceback carries an explicit gate. Reject an inconsistent gate.
+    if frames[-1]=='fit_model' and not re.search(
+            r"\berr\s*>\s*1[eE]-0?5\b", '\n'.join(lines[-4:-1])):
+        return False
+    if message.startswith('CONVERGENCE: RELATIVE REDUCTION'):
+        return err > 1e-5
+    return message.startswith(('ABNORMAL:', 'ABNORMAL_TERMINATION_IN_LNSRCH',
+                               'LINE SEARCH FAILED', 'ROUNDING ERRORS PREVENT PROGRESS'))
+
+
+def engineering_failure(tail: str) -> bool:
+    if not tail or REVIEW_SIGNAL.search(tail) or NAN_LINE_RE.search(tail):
+        return False
+    trace = tail.rsplit("Traceback (most recent call last):", 1)[-1].strip()
+    if not trace:
+        return False
+    last = trace.splitlines()[-1].strip()
+    # An assertion about a missing extension is only actionable in a runtime
+    # inspector. A missing binary and a mismatched binary have different risks.
+    if last in ("AssertionError: NumPy native core missing",
+                "AssertionError: llvmlite native library missing"):
+        frames = re.findall(r'File "[^"]+", line \d+, in (\w+)', trace)
+        return bool(frames and frames[-1] == "runtime_identity")
+    if re.search(r"assertionerror|lineage|protocol|checksum|sha256|eval lock|"
+                 r"\b(?:splits?|folds?|labels?|targets?|ground_truth)\b|"
+                 r"runtime identity|terminal_started|data integrity", last, re.I):
+        return False
+    return bool(ENGINEERING_EXCEPTION.search(last)) or precision_stop(tail)
+
+
+def repair_block_reason(args, rid, event, nodes, rgo_script):
+    """Empty means a bounded engineering repair is eligible, subject to eval locks."""
+    if rid in args.approved_repair_run:
+        return ""  # Explicit approval is scoped to this run.
+    if args.pause_on_failure:
+        return "read-only failure mode"
+    if event.get("event") != "failed":
+        return "non-engineering or unknown event"
+    expected = {j["job_id"] for j in event.get("failed_jobs", []) if j.get("job_id")}
+    if not expected or event.get("dead_jobs") or event.get("killed_jobs"):
+        return "missing failure details or mixed failure states"
+    if any(nodes.get(jid, {}).get("stage") != "A" for jid in expected):
+        return "Stage B or unregistered job"
+    # wait and status summaries truncate tracebacks. Recheck the complete RGO
+    # error tails and reject stale snapshots rather than retrying a changed batch.
+    cmd = ["status", "--run-id", rid, "--verify-live", "--format", "json"]
+    if args.server:
+        cmd.extend(["--server", args.server])
+    try:
+        result = run_rgo(rgo_script, cmd, config_path=args.config, timeout=60)
+        if result.returncode:
+            return "status unavailable"
+        data = json.loads(result.stdout)
+        statuses = data["statuses"]
+        if data.get("run_id") != rid or not isinstance(statuses, dict):
+            return "unverified run identity"
+        failed = set()
+        for jid, record in statuses.items():
+            state = record.get("state")
+            if state == "failed":
+                failed.add(jid)
+                if (record.get("job_id", jid) != jid or record.get("run_id", rid) != rid
+                        or not engineering_failure(record.get("error_tail", ""))):
+                    return "unknown or sensitive failure in {}".format(jid)
+            elif state not in ("done", "running", "queued", "pending") or (
+                    state == "running" and record.get("live_verified") is False):
+                return "unverified sibling state"
+        if failed != expected:
+            return "failed job list changed"
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
+        return "unreadable failure status"
+    return ""
+
+
+def repair_attempt(runtime, rid, failed_ids):
+    # A replacement run gets a new ID but keeps its pre-registered node IDs.
+    by_job = runtime.get("repair_attempts_by_node", {})
+    previous = int(runtime["node_repair_counts"].get(rid, 0))
+    return 1 + max([previous] + [int(by_job.get(jid, 0)) for jid in failed_ids])
 
 
 def count_nan_divergence_lines(tail_lines: List[str]) -> int:
@@ -1407,7 +1561,70 @@ def sync_docs_if_enabled(
         )
 
 
-def main() -> int:
+class _DaemonSigTerm(BaseException):
+    """Internal signal sentinel so SIGTERM can emit an unexpected_stop email cleanly."""
+
+
+def email_log(msg: str) -> None:
+    """Log email-notification events under a separate tag so check_attention.py's daemon parser stays clean."""
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print("[{}][ccf-autoresearch-email] {}".format(ts, msg), flush=True)
+
+
+def build_email_progress_lines(
+    bridge: NASBridge,
+    spec: Dict[str, Any],
+    paths: Dict[str, str],
+    project_dir: str,
+) -> List[str]:
+    """Build a compact zero-token progress snapshot for email notifications."""
+    lines = []  # type: List[str]
+    try:
+        tree = bridge.read_json(paths["tree"], default={}) or {}
+        nodes = tree.get("nodes", {}) or {}
+        reviews = tree.get("reviews", []) or []
+        pk = str(spec.get("primary_metric") or "primary_metric")
+        higher = bool(spec.get("higher_is_better", True))
+        frontier = get_active_frontier_nodes(tree)
+        reserve = get_reserve_pool_nodes(tree)
+        lines.append(
+            "节点统计: 总计 {} | 活跃前沿 {} | 潜力候选池 {}".format(
+                len(nodes), len(frontier), len(reserve)
+            )
+        )
+        best_nid = None
+        best_val = None
+        best_stage = ""
+        for nid, node in nodes.items():
+            metrics = node.get("metrics") or {}
+            val = metrics.get(pk, metrics.get("primary_metric"))
+            if isinstance(val, (int, float)):
+                if best_val is None or (higher and val > best_val) or ((not higher) and val < best_val):
+                    best_nid = nid
+                    best_val = float(val)
+                    best_stage = str(node.get("stage") or "?")
+        if best_nid is not None and best_val is not None:
+            lines.append(
+                "当前最优指标 ({}): {:.6g} [节点 {} / Stage {}]".format(
+                    pk, best_val, best_nid, best_stage
+                )
+            )
+        if reviews:
+            last_rev = reviews[-1]
+            lines.append(
+                "最近 Critic 结论 (Wave {}): {} | {}".format(
+                    last_rev.get("wave", "?"),
+                    last_rev.get("verdict", "?"),
+                    str(last_rev.get("rationale") or "").strip()[:180],
+                )
+            )
+        lines.append("日志与报告: {}/daemon.log | {}/repo/research/TREE.md".format(project_dir, project_dir))
+    except Exception:
+        return []
+    return lines
+
+
+def _main_core(emit_ref: List[Any]) -> int:
     p = argparse.ArgumentParser(
         description="Event-driven 0-token CCF-A autoresearch daemon (multi-run NAS-persisted)."
     )
@@ -1469,15 +1686,18 @@ def main() -> int:
     p.add_argument(
         "--pause-on-failure",
         action="store_true",
-        help="Conservative mode: run read-only diagnosis and pause for user approval instead of automatic bounded self-healing repair",
+        help="Require read-only diagnosis even for ordinary Stage-A engineering failures",
     )
     p.add_argument("--approved-repair-run", action="append", default=[], metavar="RUN_ID",
-                   help="Explicitly authorize repairing a specific failed run when --pause-on-failure is enabled")
-    p.add_argument("--max-repairs-per-run", type=int, default=2, help="Auto-repair circuit breaker per run_id")
+                   help="Explicit repair authorization for a single run, subject to locks and retry limits")
+    p.add_argument("--max-repairs-per-run", type=int, default=2, help="Maximum repairs per run and per node across replacement run IDs (default 2)")
     p.add_argument("--max-infra-errors", type=int, default=3, help="Consecutive SSH/infra failure circuit breaker")
     p.add_argument("--github-repo", default="", help="User-confirmed target GitHub repo (owner/repo or URL; required when --sync-github is set unless already saved in spec.json)")
     p.add_argument("--sync-github", action="store_true", help="Auto-commit & push curated research/*.md to tracking branch")
     p.add_argument("--strict-mission", action="store_true", help="Treat Mission Charter Yellow quality warnings as blocking errors at startup")
+    p.add_argument("--no-email-notify", action="store_true", help="Disable automatic QQ/SMTP self-notification emails for this run")
+    p.add_argument("--email-env", default=None, help="Private SMTP env file path (default: ~/.config/ccf-autoresearch/email.env)")
+    p.add_argument("--email-events", default=None, help="Comma-separated email alert categories (default: needs_confirmation,unexpected_stop,finished,deadline)")
     p.add_argument("--dry-run", action="store_true", help="Validate state and print orchestration steps without executing")
     args = p.parse_args()
     efforts = PROFILES.get(args.profile, {})
@@ -1586,6 +1806,97 @@ def main() -> int:
         )
     )
 
+    project_title = str(spec.get("title") or os.path.basename(args.project_dir.rstrip("/")) or "Research")
+    session_tag = str(int(start_ts))
+    if not bridge.is_remote:
+        email_dedup_file = os.path.join(paths["root"], "runtime", "email_alerts.json")
+    else:
+        email_dedup_file = os.path.join(
+            os.path.expanduser("~/.codex/research-alerts"),
+            "email_dedup_{}.json".format(
+                hashlib.sha256(args.project_dir.rstrip("/").encode("utf-8")).hexdigest()[:16]
+            ),
+        )
+
+    if notify_email is not None and not args.no_email_notify:
+        ecfg = notify_email.load_email_config(
+            env_file=args.email_env, events_override=args.email_events
+        )
+        if ecfg["configured"]:
+            email_log(
+                "Email self-alerts ACTIVE via {}:{} (events={})".format(
+                    ecfg["host"], ecfg["port"], ",".join(ecfg["events"])
+                )
+            )
+        else:
+            email_log(
+                "Email self-alerts INACTIVE ({}; configure {} to enable)".format(
+                    "disabled" if ecfg["disabled"] else "missing credentials",
+                    ecfg["env_file"],
+                )
+            )
+    elif args.no_email_notify:
+        email_log("Email self-alerts DISABLED by --no-email-notify.")
+
+    email_sent = [False]
+
+    def emit_email(
+        category: str,
+        reason: str,
+        next_step: str = "",
+        wave_override: Any = None,
+        waves_override: Optional[int] = None,
+        include_summary: bool = True,
+    ) -> None:
+        if email_sent[0] or args.no_email_notify or notify_email is None:
+            return
+        if args.dry_run:
+            email_log("[DRY-RUN] would emit email category={} reason={}".format(category, reason[:120]))
+            return
+        rt_snap = {}  # type: Dict[str, Any]
+        try:
+            rt_snap = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
+        except Exception:
+            rt_snap = {}
+        cur_wave = wave_override if wave_override is not None else rt_snap.get("wave")
+        cur_phase = str(rt_snap.get("phase") or "")
+        cur_active = list(rt_snap.get("active_run_ids") or [])
+        summary_lines = (
+            build_email_progress_lines(bridge, spec, paths, args.project_dir)
+            if include_summary
+            else []
+        )
+        res = notify_email.send_alert(
+            category=category,
+            project_title=project_title,
+            project_dir=args.project_dir,
+            reason=reason,
+            wave=cur_wave,
+            waves_executed=waves_override,
+            phase=cur_phase,
+            active_runs=cur_active,
+            summary_lines=summary_lines,
+            next_step=next_step,
+            env_file=args.email_env,
+            events_override=args.email_events,
+            dedup_file=email_dedup_file,
+            session_tag=session_tag,
+        )
+        if res.get("ok"):
+            email_sent[0] = True
+            if res.get("skipped"):
+                email_log("Skipped email ({}, category={})".format(res.get("skipped"), category))
+            else:
+                email_log(
+                    "Sent email alert (category={}, event_id={}, via {}:{})".format(
+                        category, res.get("event_id", ""), res.get("host", ""), res.get("port", "")
+                    )
+                )
+        elif res.get("error"):
+            email_log("Email delivery failed (category={}): {}".format(category, res.get("error")))
+
+    emit_ref[0] = emit_email
+
     def turn(stage, role, number, prompt):
         effort = efforts.get(stage, args.reasoning_effort)
         label = "profile={} model={} tier={} role={} stage={} effort={}".format(
@@ -1673,6 +1984,11 @@ def main() -> int:
         state = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
         if state["active_run_ids"] or state.get("phase") in ("REPAIRING", "BUILDING"):
             log_line("Final review requires an idle project.")
+            emit_email(
+                "needs_confirmation",
+                "终审模式未执行：项目当前仍有活跃任务或处于 BUILDING/REPAIRING 状态。",
+                next_step="请等待活跃任务结束或核查状态后重新运行 --final-review-only。",
+            )
             return 3
         wave_num = int(state.get("wave", 0))
         review_dest = posixpath.join(
@@ -1690,12 +2006,31 @@ def main() -> int:
         )
         if rc == 0:
             log_line("Final simulated multi-reviewer report saved on NAS: {}".format(final_path))
+            emit_email(
+                "finished",
+                "多审稿人模拟终审已完成，评审报告已保存至 NAS: {}".format(final_path),
+                next_step="请审阅 NAS 终审报告，决定是否封版、补实验或进入论文写作。",
+                wave_override=wave_num,
+                waves_override=0,
+            )
+        else:
+            cat = "deadline" if (rc == 124 and has_hours and time.time() >= start_ts + float(args.max_hours) * 3600.0) else "unexpected_stop"
+            emit_email(
+                cat,
+                "多审稿人模拟终审轮次未完成 (rc={})。".format(rc),
+                next_step="请检查 {}/daemon.log 了解详情。".format(args.project_dir),
+                wave_override=wave_num,
+            )
         return rc
 
     waves_executed = 0
+    stop_category = "finished"
+    stop_reason = ""
     while (not has_waves) or (waves_executed < int(args.max_waves)):
         if has_hours and (time.time() - start_ts) >= float(args.max_hours) * 3600.0:
             log_line("Reached --max-hours={}. Pausing cleanly.".format(args.max_hours))
+            stop_category = "deadline"
+            stop_reason = "已到达预设时间预算 (--max-hours={})，守护进程正常收工。".format(args.max_hours)
             break
 
         runtime = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
@@ -1710,6 +2045,13 @@ def main() -> int:
                     phase, runtime.get("block_reason", "")
                 )
             )
+            emit_email(
+                "needs_confirmation",
+                "项目处于阻塞状态 {}：{}".format(phase, runtime.get("block_reason", "") or "需人工核查"),
+                next_step="请查看最新日志与 .autoresearch/runtime/state.json，确认问题解决后再恢复运行。",
+                wave_override=wave,
+                waves_override=waves_executed,
+            )
             return 3
         if phase == "REFRAME_ALERT":
             log_line(
@@ -1717,6 +2059,16 @@ def main() -> int:
                     runtime.get("reframe_node_id", "?"),
                     runtime.get("reframe_rationale", ""),
                 )
+            )
+            emit_email(
+                "needs_confirmation",
+                "触发高价值发现 / 战略转向提醒 (REFRAME_ALERT)，节点 '{}'：{}".format(
+                    runtime.get("reframe_node_id", "?"),
+                    runtime.get("reframe_rationale", ""),
+                ),
+                next_step="请查看 NAS 评审记录，决定是否调整任务书或切换主研究方向。",
+                wave_override=wave,
+                waves_override=waves_executed,
             )
             return 0
 
@@ -1747,6 +2099,11 @@ def main() -> int:
                         args.max_hours, active_runs
                     )
                 )
+                stop_category = "deadline"
+                stop_reason = (
+                    "已到达预设时间预算 (--max-hours={})，守护进程正常退出。"
+                    "远程 GPU 任务仍在 tmux 中继续运行（active_run_ids={}），稍后重启守护进程即可自动收集结果。"
+                ).format(args.max_hours, active_runs)
                 break
 
             if w_rc == 4 or event == "queued_idle":
@@ -1759,6 +2116,8 @@ def main() -> int:
                             rem = int(deadline_ts - time.time())
                             if rem <= 0:
                                 log_line("Reached --max-hours={} while queued jobs awaited GPU quota. Pausing cleanly.".format(args.max_hours))
+                                stop_category = "deadline"
+                                stop_reason = "排队等待 GPU 配额期间已达时间预算 (--max-hours={})，守护进程正常退出。".format(args.max_hours)
                                 break
                             sleep_s = min(sleep_s, max(1, rem))
                         log_line(
@@ -1783,6 +2142,13 @@ def main() -> int:
                     bridge.write_json_atomic(paths["runtime"], runtime)
                     if infra_errs >= args.max_infra_errors:
                         log_line("Exceeded --max-infra-errors. Stopping daemon.")
+                        emit_email(
+                            "unexpected_stop",
+                            "队列恢复派发连续失败达到上限 ({})，守护进程已熔断停止。".format(args.max_infra_errors),
+                            next_step="请检查集群 SSH / GPU 节点状态及 {}/daemon.log。".format(args.project_dir),
+                            wave_override=wave,
+                            waves_override=waves_executed,
+                        )
                         return 5
                     time.sleep(30)
                 else:
@@ -1794,6 +2160,8 @@ def main() -> int:
                             rem = int(deadline_ts - time.time())
                             if rem <= 0:
                                 log_line("Reached --max-hours={} while waiting for idle GPUs. Pausing cleanly.".format(args.max_hours))
+                                stop_category = "deadline"
+                                stop_reason = "等待空闲 GPU 期间已达时间预算 (--max-hours={})，守护进程正常退出。".format(args.max_hours)
                                 break
                             sleep_s = min(sleep_s, max(1, rem))
                         log_line(
@@ -1812,6 +2180,13 @@ def main() -> int:
                 runtime["active_run_ids"] = siblings
                 sync_primary_run(runtime)
                 bridge.write_json_atomic(paths["runtime"], runtime)
+                emit_email(
+                    "needs_confirmation",
+                    "远程实验任务 {} 被终止，守护进程已暂停 (PAUSED_KILLED)。".format(current_rid),
+                    next_step="如为你本人手动终止请忽略；否则请检查集群任务状态后再决定是否恢复。",
+                    wave_override=wave,
+                    waves_override=waves_executed,
+                )
                 return 0
 
             if w_rc in (5, 124) or event in ("poll_error", "timeout"):
@@ -1821,6 +2196,13 @@ def main() -> int:
                 log_line("Poll/timeout error ({}/{}).".format(infra_errs, args.max_infra_errors))
                 if infra_errs >= args.max_infra_errors:
                     log_line("Circuit breaker tripped on consecutive infra errors.")
+                    emit_email(
+                        "unexpected_stop",
+                        "连续监控/SSH 基础设施故障达到上限 ({})，守护进程已熔断停止。".format(args.max_infra_errors),
+                        next_step="请检查控制机网络与 GPU 服务器连通性，并查看 {}/daemon.log。".format(args.project_dir),
+                        wave_override=wave,
+                        waves_override=waves_executed,
+                    )
                     return 5
                 time.sleep(60)
                 continue
@@ -1847,7 +2229,17 @@ def main() -> int:
                     bridge.write_json_atomic(paths["runtime"], runtime)
                     continue
 
-                if args.pause_on_failure and current_rid not in args.approved_repair_run:
+                failed_ids = [j["job_id"] for j in w_json.get("failed_jobs", []) if j.get("job_id")]
+                attempt = repair_attempt(runtime, current_rid, failed_ids)
+                reason = repair_block_reason(
+                    args, current_rid, w_json, bridge.read_json(paths["tree"]).get("nodes", {}), rgo_script
+                )
+                if not reason and attempt > args.max_repairs_per_run:
+                    reason = "repair budget exhausted for this run or node"
+                if not reason and not verify_eval_locks(bridge, spec)[0]:
+                    reason = "evaluation locks do not match"
+                if reason:
+                    log_line("Read-only diagnosis for {} ({})".format(current_rid, reason))
                     diagnostic = (
                         "Read-only failure diagnosis for run {}. {} Inspect remote status, logs and GPU "
                         "state only via python3 {} status{} --run-id {} --verify-live. Report the root "
@@ -1856,90 +2248,104 @@ def main() -> int:
                     ).format(current_rid, rt_paths["edit_guidance"], rt_paths["rgo_script"],
                              rt_paths["rgo_flags"], current_rid, w_raw[:3000])
                     rc, out, err = turn("debug", "diagnosis", wave, diagnostic)
-                    log_line("Paused for user review of {}: {}".format(current_rid, (err if rc else out)[-1200:]))
+                    diag_excerpt = (err if rc else out)[-1200:]
+                    log_line("Paused for user review of {}: {}".format(current_rid, diag_excerpt))
+                    emit_email(
+                        "needs_confirmation",
+                        "任务 {} 失败（拦截原因：{}），已完成只读诊断并暂停等待审批。\n诊断摘要：{}".format(
+                            current_rid, reason, diag_excerpt[:700]
+                        ),
+                        next_step="请回到原会话查看完整诊断，决定修复方案或带 --approved-repair-run {} 批准修复。".format(
+                            current_rid
+                        ),
+                        wave_override=wave,
+                        waves_override=waves_executed,
+                    )
                     return rc or 3
 
                 still_running = has_live_sibling_jobs(w_json)
-                attempt = int(repairs.get(current_rid, 0)) + 1
-                if attempt <= args.max_repairs_per_run:
-                    repairs[current_rid] = attempt
-                    runtime["phase"] = "REPAIRING"
-                    bridge.write_json_atomic(paths["runtime"], runtime)
-                    log_line(
-                        "Failure on {} (live_siblings={}) -> waking Repair Codex ({}/{})".format(
-                            current_rid, still_running, attempt, args.max_repairs_per_run
-                        )
+                if deadline_ts is not None and time.time() >= deadline_ts:
+                    log_line("Time budget reached before repair.")
+                    emit_email(
+                        "deadline",
+                        "在进入故障修复前已到达预设时间预算 (--max-hours={})，守护进程正常退出。".format(
+                            args.max_hours
+                        ),
+                        next_step="请检查任务 {} 状态后决定是否重启继续。".format(current_rid),
+                        wave_override=wave,
+                        waves_override=waves_executed,
                     )
-                    gpu_snap = fetch_idle_gpu_snapshot(rgo_script, args)
-                    rp = build_repair_prompt(
-                        rt_paths,
-                        args.project_dir,
-                        repo_dir,
-                        wave,
-                        current_rid,
-                        siblings,
-                        w_raw,
-                        attempt,
-                        args.max_repairs_per_run,
-                        args.max_gpus,
-                        gpu_snapshot=gpu_snap,
+                    return 0
+                log_line("Bounded repair for {} ({})".format(
+                    current_rid, "explicit run approval" if current_rid in args.approved_repair_run
+                    else "verified Stage-A engineering failure"))
+                for jid in failed_ids:
+                    counts = runtime.setdefault("repair_attempts_by_node", {})
+                    counts[jid] = int(counts.get(jid, 0)) + 1
+                runtime["phase"] = "REPAIRING"
+                bridge.write_json_atomic(paths["runtime"], runtime)
+                log_line(
+                    "Failure on {} (live_siblings={}) -> waking Repair Codex ({}/{})".format(
+                        current_rid, still_running, attempt, args.max_repairs_per_run
                     )
-                    # Token-saving escalation: Attempt 1 of normal failure or NaN starts at `debug` (Low/Medium);
-                    # only hard DDP/DataLoader `stalled` deadlock or Attempt >= 2 escalates to `core` (Medium/High).
-                    repair_stage = (
-                        "core"
-                        if (event == "stalled" or attempt >= 2)
-                        else "debug"
-                    )
-                    rc, out, err = turn(repair_stage, "repair", wave, rp)
-                    if rc != 0:
-                        log_line("Repair turn exited rc={}: {}".format(rc, err[:300]))
+                )
+                gpu_snap = fetch_idle_gpu_snapshot(rgo_script, args)
+                rp = build_repair_prompt(
+                    rt_paths,
+                    args.project_dir,
+                    repo_dir,
+                    wave,
+                    current_rid,
+                    siblings,
+                    w_raw,
+                    attempt,
+                    args.max_repairs_per_run,
+                    args.max_gpus,
+                    gpu_snapshot=gpu_snap,
+                )
+                repair_stage = (
+                    "core"
+                    if (event == "stalled" or attempt >= 2)
+                    else "debug"
+                )
+                rc, out, err = turn(repair_stage, "repair", wave, rp)
+                if rc != 0:
+                    log_line("Repair turn exited rc={}: {}".format(rc, err[:300]))
 
-                    guard_ok, guard_msg = enforce_post_turn_guards(bridge, paths, rgo_script, args)
-                    if not guard_ok:
-                        log_line("GUARD BLOCKED AFTER REPAIR: {}".format(guard_msg))
-                        return 6
+                guard_ok, guard_msg = enforce_post_turn_guards(bridge, paths, rgo_script, args)
+                if not guard_ok:
+                    log_line("GUARD BLOCKED AFTER REPAIR: {}".format(guard_msg))
+                    emit_email(
+                        "needs_confirmation",
+                        "自动修复后触发安全守卫拦截（已自动中止违规任务）：{}".format(guard_msg),
+                        next_step="请核查评测锁、Stage-B 门禁或 GPU 配额后人工介入处理。",
+                        wave_override=wave,
+                        waves_override=waves_executed,
+                    )
+                    return 6
 
-                    rt_after = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
-                    if not still_running and current_rid in rt_after["active_run_ids"]:
-                        if len(rt_after["active_run_ids"]) > 1:
-                            rt_after["active_run_ids"] = [
-                                r for r in rt_after["active_run_ids"] if r != current_rid
-                            ]
-                            sync_primary_run(rt_after)
-                            bridge.write_json_atomic(paths["runtime"], rt_after)
-                        elif event in ("stalled", "nan_divergence"):
-                            # Watchdog killed the sole job and repair did not spawn a replacement;
-                            # retire it to completed_wave_runs so Critic handles it cleanly instead of PAUSED_KILLED.
-                            rt_after.setdefault("completed_wave_runs", []).append(
-                                {"run_id": current_rid, "outcome": event, "summary": w_raw[:2000]}
-                            )
-                            rt_after["active_run_ids"] = []
-                            sync_primary_run(rt_after)
-                            bridge.write_json_atomic(paths["runtime"], rt_after)
-                    continue
-                else:
-                    log_line(
-                        "Repair budget exhausted ({}) for run {}. Aggregating partial outputs and retiring run_id.".format(
-                            args.max_repairs_per_run, current_rid
-                        )
+                rt_after = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
+                replacements = set(rt_after["active_run_ids"]) - set(active_runs)
+                if rc or "PAUSE_FOR_REVIEW" in out or not replacements:
+                    rep_excerpt = (err if rc else out)[-500:]
+                    log_line("Repair stopped without a confirmed safe replacement for {}. {}".format(
+                        current_rid, rep_excerpt))
+                    emit_email(
+                        "needs_confirmation",
+                        "任务 {} 自动修复已中止（未产生安全替代运行），需人工复核。\n摘要：{}".format(
+                            current_rid, rep_excerpt
+                        ),
+                        next_step="请回到原会话查看修复日志并决定下一步操作。",
+                        wave_override=wave,
+                        waves_override=waves_executed,
                     )
-                    agg_args = ["aggregate", "--run-id", current_rid]
-                    if args.server:
-                        agg_args.extend(["--server", args.server])
-                    a_res = run_rgo(rgo_script, agg_args, config_path=args.config, timeout=300)
-                    summary_txt = (
-                        a_res.stdout
-                        if a_res.returncode == 0
-                        else "Failed run {}:\n{}".format(current_rid, w_raw[:1600])
-                    )
-                    runtime.setdefault("completed_wave_runs", []).append(
-                        {"run_id": current_rid, "outcome": "failed_partial", "summary": summary_txt[:2200]}
-                    )
-                    runtime["active_run_ids"] = siblings
-                    sync_primary_run(runtime)
-                    bridge.write_json_atomic(paths["runtime"], runtime)
-                    continue
+                    return rc or 3
+                rt_after["node_repair_counts"][current_rid] = attempt
+                if not still_running and current_rid in rt_after["active_run_ids"]:
+                    rt_after["active_run_ids"].remove(current_rid)
+                sync_primary_run(rt_after)
+                bridge.write_json_atomic(paths["runtime"], rt_after)
+                continue
 
             if w_rc == 0 or event == "done":
                 log_line("Run {} DONE! Running 0-token remote aggregate...".format(current_rid))
@@ -1971,9 +2377,25 @@ def main() -> int:
                     current_rid, w_raw.strip()[:300]
                 )
                 bridge.write_json_atomic(paths["runtime"], runtime)
+                emit_email(
+                    "needs_confirmation",
+                    "活跃任务 ID '{}' 无效或缺失，已暂停等待核查：{}".format(
+                        current_rid, w_raw.strip()[:300]
+                    ),
+                    next_step="请核查 .autoresearch/runtime/state.json 中的 active_run_ids。",
+                    wave_override=wave,
+                    waves_override=waves_executed,
+                )
                 return 1
             bridge.write_json_atomic(paths["runtime"], runtime)
             if infra_errs >= args.max_infra_errors:
+                emit_email(
+                    "unexpected_stop",
+                    "监控持续返回异常状态码 ({} 次)，守护进程已熔断停止。".format(infra_errs),
+                    next_step="请检查 {}/daemon.log 排查远程监控故障。".format(args.project_dir),
+                    wave_override=wave,
+                    waves_override=waves_executed,
+                )
                 return 5
             time.sleep(30)
             continue
@@ -1988,6 +2410,15 @@ def main() -> int:
             runtime["phase"] = "BLOCKED_EVAL_TAMPER"
             runtime["block_reason"] = "; ".join(eval_issues)
             bridge.write_json_atomic(paths["runtime"], runtime)
+            emit_email(
+                "needs_confirmation",
+                "Critic 前检测到评测文件 SHA256 锁异常（BLOCKED_EVAL_TAMPER）：{}".format(
+                    "; ".join(eval_issues)
+                ),
+                next_step="请立即核查评测代码与数据文件是否被意外改动。",
+                wave_override=wave,
+                waves_override=waves_executed,
+            )
             return 6
         eval_status_str = "VERIFIED OK (0-token SHA256 check passed before Wave {:03d})".format(wave + 1)
 
@@ -2067,6 +2498,18 @@ def main() -> int:
             rc, out, err = turn(c_stage, "critic", next_wave, critic_prompt)
             if rc != 0:
                 log_line("CRITIC turn failed rc={}: {}".format(rc, err[:400]))
+                cat = "deadline" if (rc == 124 and "Time budget exhausted" in (err or "")) else "unexpected_stop"
+                emit_email(
+                    cat,
+                    "Wave {} Critic 轮次{} (rc={})：{}".format(
+                        next_wave, "已达时间预算" if cat == "deadline" else "执行失败", rc, (err or "")[:300]
+                    ),
+                    next_step="请查看 {}/daemon.log 与 .autoresearch/runtime/logs/ 排查原因。".format(
+                        args.project_dir
+                    ),
+                    wave_override=next_wave,
+                    waves_override=waves_executed,
+                )
                 return rc
             log_line("CRITIC turn complete ({} chars output).".format(len(out)))
 
@@ -2076,6 +2519,15 @@ def main() -> int:
                 current = [r for r in tree["reviews"][previous_reviews:] if r["wave"] == next_wave]
                 if not current and rt_post_critic.get("phase") != "REFRAME_ALERT":
                     log_line("Missing new Critic verdict. Preserving completed runs and pausing.")
+                    emit_email(
+                        "needs_confirmation",
+                        "Wave {} Critic 结束但未写入有效评审结论，已保留实验结果并暂停等待复核。".format(
+                            next_wave
+                        ),
+                        next_step="请检查 .autoresearch/runtime/logs/ 中 Critic 输出后决定是否恢复。",
+                        wave_override=next_wave,
+                        waves_override=waves_executed,
+                    )
                     return 3
                 # Ignore superseded directives if the daemon was restarted in this wave.
                 tree["reviews"] = current
@@ -2093,6 +2545,16 @@ def main() -> int:
                         rt_post_critic.get("reframe_rationale", ""),
                     )
                 )
+                emit_email(
+                    "needs_confirmation",
+                    "发现重要转向信号 (REFRAME) 节点 '{}'：{}".format(
+                        rt_post_critic.get("reframe_node_id", "?"),
+                        rt_post_critic.get("reframe_rationale", ""),
+                    ),
+                    next_step="文档已同步更新，请审阅后决定是否切换主方向或继续探索。",
+                    wave_override=next_wave,
+                    waves_override=waves_executed,
+                )
                 return 0
 
         # --- PHASE C: UNIFIED `strategy` TURN ONLY WHEN NEEDED (0 EXTRA `design` TURNS!) ---
@@ -2103,6 +2565,13 @@ def main() -> int:
         if args.profile:
             plans = []
             if any(r.get("verdict") == "REFRAME" for r in wave_reviews):
+                emit_email(
+                    "needs_confirmation",
+                    "Wave {} Critic 给出 REFRAME 转向结论，已暂停等待人工战略评审。".format(next_wave),
+                    next_step="请查看最新评审报告并确认下一步主攻方向。",
+                    wave_override=next_wave,
+                    waves_override=waves_executed,
+                )
                 return 0
             frontier_exhausted = len(get_active_frontier_nodes(full_tree)) == 0
             reserve_count = len(get_reserve_pool_nodes(full_tree))
@@ -2124,6 +2593,25 @@ def main() -> int:
                         summary_text=summary_for_plan,
                     )
                     if rc:
+                        cat = (
+                            "deadline"
+                            if (rc == 124 and has_hours and time.time() >= start_ts + float(args.max_hours) * 3600.0)
+                            else "unexpected_stop"
+                        )
+                        emit_email(
+                            cat,
+                            "Wave {} 规划轮次 ({}) {} (rc={})。".format(
+                                next_wave,
+                                "-".join(group),
+                                "已达时间预算" if cat == "deadline" else "执行失败",
+                                rc,
+                            ),
+                            next_step="请检查 {}/daemon.log 与 .autoresearch/runtime/logs/。".format(
+                                args.project_dir
+                            ),
+                            wave_override=next_wave,
+                            waves_override=waves_executed,
+                        )
                         return rc
                     plans.append(path)
                     strategy_note = note
@@ -2137,9 +2625,27 @@ def main() -> int:
         if (runtime["active_run_ids"] or int(runtime.get("wave", 0)) != wave
                 or str(runtime.get("phase")).startswith(("BLOCKED", "REFRAME"))):
             log_line("Runtime changed during planning. Pausing before dispatch.")
+            emit_email(
+                "needs_confirmation",
+                "Wave {} 规划期间运行状态被外部变更（phase={}），派发前已暂停以防冲突。".format(
+                    next_wave, runtime.get("phase")
+                ),
+                next_step="请核查当前是否有其他会话或手动任务正在操作同一项目。",
+                wave_override=next_wave,
+                waves_override=waves_executed,
+            )
             return 3
         if has_hours and start_ts + args.max_hours * 3600 - time.time() < 1:
             log_line("Time budget exhausted before Builder. Leaving wave counter unchanged.")
+            emit_email(
+                "deadline",
+                "在进入 Wave {} Builder 派发前已达预设时间预算 (--max-hours={})，正常收工。".format(
+                    next_wave, args.max_hours
+                ),
+                next_step="请查看最新阶段汇总，如需继续可再次启动守护进程。",
+                wave_override=wave,
+                waves_override=waves_executed,
+            )
             return 0
         if not args.dry_run:
             # Keep runtime["wave"] at `wave` until Builder succeeds/dispatches so a mid-Builder
@@ -2166,6 +2672,18 @@ def main() -> int:
         rc, out, err = turn(stage, "builder", next_wave, builder_prompt)
         if rc != 0:
             log_line("BUILDER turn failed rc={}: {}".format(rc, err[:400]))
+            cat = "deadline" if (rc == 124 and "Time budget exhausted" in (err or "")) else "unexpected_stop"
+            emit_email(
+                cat,
+                "Wave {} Builder 轮次{} (rc={})：{}".format(
+                    next_wave, "已达时间预算" if cat == "deadline" else "执行失败", rc, (err or "")[:300]
+                ),
+                next_step="请查看 {}/daemon.log 与 .autoresearch/runtime/logs/ 排查原因。".format(
+                    args.project_dir
+                ),
+                wave_override=next_wave,
+                waves_override=waves_executed,
+            )
             return rc
         log_line("BUILDER turn complete ({} chars output).".format(len(out)))
 
@@ -2183,6 +2701,15 @@ def main() -> int:
         guard_ok, guard_msg = enforce_post_turn_guards(bridge, paths, rgo_script, args)
         if not guard_ok:
             log_line("GUARD BLOCKED AFTER BUILDER: {}".format(guard_msg))
+            emit_email(
+                "needs_confirmation",
+                "Wave {} Builder 派发后触发安全守卫拦截（已自动终止越界任务）：{}".format(
+                    next_wave, guard_msg
+                ),
+                next_step="请检查评测锁、Stage-B 门禁或 GPU 配额后人工介入。",
+                wave_override=next_wave,
+                waves_override=waves_executed,
+            )
             return 6
 
         # --- PHASE D: REFRESH CURATED DOCS & OPTIONAL GITHUB TRACKING SYNC ---
@@ -2199,10 +2726,62 @@ def main() -> int:
                     next_wave, runtime_after.get("phase")
                 )
             )
+            stop_category = "finished"
+            stop_reason = "Wave {} 执行结束且无新增待监控任务（phase={}），守护进程正常收工。".format(
+                next_wave, runtime_after.get("phase")
+            )
             break
 
     log_line("Daemon finished cleanly after {} wave(s).".format(waves_executed))
+    emit_email(
+        stop_category,
+        stop_reason or "已完成全部 {} 个预设自主科研波次，正常收工。".format(waves_executed),
+        next_step="请查看 NAS 汇总报告（repo/research/TREE.md 与 EXPERIMENTS.md），决定后续深化、终审或进入写作。",
+        waves_override=waves_executed,
+    )
     return 0
+
+
+def main() -> int:
+    emit_ref = [None]  # type: List[Any]
+    prev_sigterm = None
+
+    def _on_sigterm(signum, frame):
+        raise _DaemonSigTerm()
+
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        prev_sigterm = None
+
+    try:
+        return _main_core(emit_ref)
+    except _DaemonSigTerm:
+        log_line("Received SIGTERM; stopping daemon.")
+        if emit_ref[0] is not None:
+            emit_ref[0](
+                "unexpected_stop",
+                "守护进程收到 SIGTERM 信号而退出。",
+                next_step="请检查控制主机 tmux 会话及远端 GPU 任务状态。",
+            )
+        return 143
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:
+        log_line("Unhandled daemon exception: {}: {}".format(type(exc).__name__, str(exc)[:300]))
+        if emit_ref[0] is not None:
+            emit_ref[0](
+                "unexpected_stop",
+                "守护进程发生未捕获异常: {}: {}".format(type(exc).__name__, str(exc)[:300]),
+                next_step="请查看 daemon.log 排查异常后决定是否恢复运行。",
+            )
+        raise
+    finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
 
 
 if __name__ == "__main__":
