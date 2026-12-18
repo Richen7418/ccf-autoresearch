@@ -10,7 +10,8 @@ Works 24/7 even when your Mac is asleep, locked, or offline. `research_daemon.py
    - `needs_confirmation`: human review pauses (`Paused for user review`, `Repair stopped`, `GUARD BLOCKED`, `BLOCKED_*`, `REFRAME_ALERT`, `PAUSED_KILLED`, missing Critic verdict, runtime conflict).
    - `unexpected_stop`: infrastructure circuit breaker, failed Codex turn, `SIGTERM`, or unhandled daemon exception.
    - `deadline`: `--max-hours` wall-clock time budget reached (clean wrap-up summary).
-   - `finished`: all `--max-waves` completed, `--final-review-only` completed, or Builder finished cleanly with no new active runs (clean wrap-up summary).
+   - `finished` applies when the wave limit or requested final review is complete, or the Builder explicitly reports mission completion with a verified nonempty report.
+   - An empty Builder turn does not complete a wave. During authorized recovery a live daemon stays in `running`. A pre-dispatch hold (`BLOCKED_PRE_DISPATCH`) triggers `needs_confirmation` and preserves pending directives. A legacy clean exit that explicitly logged no registered runs while still `BUILDING` also requires confirmation before the deadline. An unexplained clean exit in that phase counts as `unexpected_stop`.
    *(Override per run via `--email-events <csv>` or opt out via `--no-email-notify`.)*
 2. **Verify & Test on Your Linux Control Host** (never print or log `CCF_AR_SMTP_PASS`):
    ```bash

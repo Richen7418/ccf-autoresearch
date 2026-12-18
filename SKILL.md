@@ -103,7 +103,7 @@ Always map user launch preferences explicitly to `research_daemon.py` flags befo
 - Target GitHub repository (**REQUIRED if syncing**): `--github-repo <owner/repo|url> --sync-github` (verified against `origin` before pushing to `research/log`; omit `--sync-github` if user opts out).
 - Reasoning compute tier (**REQUIRED — ask the user!**): map 省钱档 -> `--profile economy`, 均衡档 -> `--profile balanced`, 科研旗舰档 -> `--profile research-max`. (Only use `--reasoning-effort <level>` instead of `--profile` if the user explicitly asks for one uniform effort across every stage.)
 - Fast acceleration on/off: **default standard tier `--service-tier ""`** (saves 33%–50% token/credit cost during unattended multi-hour GPU runs); pass `--service-tier priority` ONLY if the user explicitly requests fast interactive acceleration.
-- Self-email alerts (auto-enabled on the Linux control host when `~/.config/ccf-autoresearch/email.env` is configured): sends zero-token SMTP/QQ Mail self-emails on human-review pauses, unexpected stops, deadline cutoff, and clean completion (pass `--no-email-notify` to disable for a run, or `--email-events needs_confirmation,unexpected_stop` to restrict events).
+- Self-email alerts (auto-enabled on the Linux control host when `~/.config/ccf-autoresearch/email.env` is configured): sends zero-token QQ/SMTP self-emails on human-review pauses, unexpected stops, deadline cutoff, and clean completion (pass `--no-email-notify` to disable for a run, or `--email-events needs_confirmation,unexpected_stop` to restrict events).
 
 ```bash
 # Run inside tmux on your Linux control host (direct NAS mount):
@@ -147,6 +147,8 @@ Each wave executes minimal isolated fresh-context turns (2–3 turns/wave instea
 1. **0-Token Aggregate, Auto-Ingest & Eval Lock Check**: Aggregates completed `active_run_ids`, reads `$RGO_JOB_DIR/{metrics.json,diagnostics.json}` directly into `tree.json` (detecting Silent Pre-Grokking & Serendipity), verifies eval SHA256 hashes, and builds a compact evidence packet. Unambiguous baseline-only waves fast-track directly to Step 3 with 0 Critic tokens.
 2. **Single Tiered Critic (`critic` or `critic_light`)**: Receives the 0-token evidence packet + inlined summary/mission digest (no redundant `analysis` turn, no redundant `summary`/`verify-eval` tool calls). Enforces Pre-Kill Fidelity before `KILL`, checks Per-Slice Champions & Reserve Pool, records binding verdicts (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`), and tags `[IMPL:routine]` or `[IMPL:core]`. On `REFRAME`, daemon pauses cleanly with a Discovery Alert.
 3. **Conditional Unified `strategy` + Guarded `builder`**: Runs ONE unified `strategy` turn (literature mining + Reserve Pool check + core idea/theory + experiment plan) **only** on kickoff, `PIVOT`, `strikes >= 2`, exhausted frontier, `[NEW_IDEA]`, or all-`KILL`/`PARK` waves; `DEEPEN`/`EXTEND`/`DIAGNOSE` waves go straight to `builder` (at `routine` or `core` effort) with pre-inlined idle GPUs, pre-registering nodes (`job_id == node_id`), dispatching via `$remote-gpu-orchestrator` **without `--watch`** within `--max-gpus`, and exiting cleanly.
+   - **Before dispatch**, advance the wave and consume pending human instructions only after registration in `active_run_ids`. For an empty turn the Builder must verify that nothing was submitted and end with `CCF_NO_DISPATCH {"action":"repair","submitted":false,"reason":"missing prerequisite"}`. Use `alternative` for an isolated dead end or `review` for required decisions. Use `complete` only for actual mission completion with a nonempty final report identified by `"report":"research/filename.md"`.
+   - **Same-wave recovery** permits one Stage-A prerequisite repair and then one authorized alternative within the original deadline, GPU quota and evaluation protocol. Verify the queue and manifests first. For incomplete nested folds, preserve fixed group assignments, verify reconstructed orders independently and keep the branch on hold until verified. Never bypass an approval, change the protocol or use target data. Set `--max-predispatch-recoveries` to 0, 1 or 2 (default 2). `--pause-on-failure` disables recovery. Ambiguous submissions, safety concerns and exhausted attempts require human review via `BLOCKED_PRE_DISPATCH` and the configured alerts. Restarting the daemon loads these rules.
 4. **Zero-Token Wait & Self-Healing Watchdogs**: Daemon monitors all `active_run_ids` with 0 LLM tokens:
    - Auto-drains `queued_idle` queues (`--resume-run`);
    - **Dual-Signal Stall/Hang Watchdog** (`--stall-minutes 25`, `--stall-confirm-polls 2`): detects deadlocked/hung jobs ONLY when BOTH job directory files are silent AND assigned GPU utilization stays `<= 2%` across consecutive polls, kills ONLY the stalled job and sends the event for diagnosis.
@@ -154,6 +156,15 @@ Each wave executes minimal isolated fresh-context turns (2–3 turns/wave instea
    - **Silent NaN/Inf Early-Kill Watchdog** (`--nan-kill-lines 5`): catches non-exiting `loss=nan/inf` runaway loops early without ever early-stopping slow/grokking convergence;
    - **Codex Timeout Auto-Retry** (`--codex-timeout 1800`, `--max-codex-retries 1`) + post-turn deterministic eval SHA256 & GPU-quota kill-switch.
 5. **Curated GitHub Sync**: Refreshes `repo/research/{TREE,PROTOCOL,EXPERIMENTS,DECISIONS}.md` on `research/log` via temporary NAS `git worktree` without disturbing `main`.
+
+### Interactive Exploration Tree & HITL Workbench (`web_ui.py`)
+
+Inspect the live solution tree, compare node schemes/slices/longitudinal curves, browse the bottom Reserve Pool (`PARK` / `revisiting` / `evicted`), promote candidates (`设为探索方向`), or submit binding Human-in-the-Loop directives stored in `.autoresearch/human_directives.json` (auto-injected at highest priority into the next wave's Critic/Strategy/Builder turns):
+- **From Mac (via SSH to your Linux NAS control host, zero port forwarding)**:
+  `python3 ~/.codex/skills/ccf-autoresearch/scripts/web_ui.py --projects-root /mnt/nas/projects --open`
+- **Directly on your Linux control host (`tmux`, direct NAS)**:
+  `python3 ~/.codex/skills/ccf-autoresearch/scripts/web_ui.py --projects-root /mnt/nas/projects --host 127.0.0.1 --port 8765` *(or `--host 0.0.0.0 --token <secret>` for LAN access)*.
+- CLI directive management: `python3 scripts/research_state.py hitl --project-dir <dir> --action list|add|cancel ...`.
 
 ## Output Contract
 

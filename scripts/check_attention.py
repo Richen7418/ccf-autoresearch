@@ -39,12 +39,22 @@ def classify(s):
     review = ('Paused for user review', 'Paused by campaign safeguard', 'Repair stopped',
               'GUARD BLOCKED', 'Missing new Critic verdict', 'Runtime changed during planning',
               '=== DISCOVERY ALERT', 'DISCOVERY ALERT', 'BLOCKED:', 'Runtime phase is BLOCKED')
-    if phase.startswith(('BLOCKED','REFRAME_ALERT')) or last.startswith(review):
+    # Older daemons printed a clean exit even when a Builder submitted nothing.
+    # Inspect only the latest launch. Never re-alert an earlier launch or a dry run.
+    legacy_empty = (not s['live'] and not s['active'] and phase == 'BUILDING'
+                    and last.startswith('Daemon finished cleanly')
+                    and any(msg.startswith('Builder finished Wave ') and
+                            'without registering active_run_ids' in msg for _, msg in lines[-2:]))
+    if legacy_empty and not s['expired']:
+        status = 'needs_confirmation'
+    elif phase.startswith(('BLOCKED','REFRAME_ALERT')) or last.startswith(review):
         status = 'needs_confirmation'
     elif s['expired'] or last.startswith(('Reached --max-hours', 'Time budget reached')):
         status = 'deadline'
     elif s['live']:
         status = 'running'
+    elif last.startswith('Daemon finished cleanly') and phase == 'BUILDING':
+        status = 'unexpected_stop'
     elif last.startswith(('Daemon finished cleanly', 'Run manually killed')) and not s['active']:
         status = 'finished'
     else:

@@ -129,7 +129,10 @@ def choose_critic_stage(tree, ingested_node_ids, completed_runs):
     return "critic"
 
 
-def planning_groups(tree, wave, efforts):
+HITL_TRIGGER_ACTIONS = ("promote_reserve", "prioritize", "guide", "resolve_reframe", "request_stage_b")
+
+
+def planning_groups(tree, wave, efforts, active_human_directives=None):
     """Schedule ONLY a single unified `strategy` turn when new direction/idea synthesis is genuinely needed.
 
     Token-saving invariants:
@@ -137,11 +140,21 @@ def planning_groups(tree, wave, efforts):
       - `explore + idea` are merged into ONE `strategy` turn (zero Ultra+Max double cold-start).
       - Active-Frontier-First: if any node in this wave has `DEEPEN`/`EXTEND`/`DIAGNOSE` (and no explicit
         `[NEW_IDEA]` or `PIVOT`), sibling `PARK`/`KILL` verdicts do NOT trigger a `strategy` turn!
+      - Pending unconsumed HITL directives requiring exploration/planning force one `strategy` turn.
     """
     reviews = [r for r in tree.get("reviews", []) if r.get("wave") == wave]
     verdicts = {r["verdict"] for r in reviews}
     if "REFRAME" in verdicts:
         raise ValueError("REFRAME requires human review")
+
+    if active_human_directives:
+        for hd in active_human_directives:
+            if (
+                str(hd.get("status") or "active") == "active"
+                and hd.get("consumed_wave") is None
+                and str(hd.get("action") or "guide").lower() in HITL_TRIGGER_ACTIONS
+            ):
+                return [["strategy"]]
 
     active_frontier = get_active_frontier_nodes(tree)
     frontier_exhausted = len(active_frontier) == 0
@@ -205,6 +218,7 @@ def advisory_prompt(
     reserve_count=0,
     mission_digest="",
     summary_text="",
+    human_directives_block="",
 ):
     if frontier_exhausted and reserve_count > 0:
         reserve_clause = (
@@ -260,7 +274,7 @@ def advisory_prompt(
     )
 
     stage_body = "\n".join(tasks[s] for s in stages if s in tasks)
-    return (
+    rendered = (
         "Advisory research turn for Wave {wave:03d}. {edit_guidance}\n"
         "Hard GPU limit: {limit}. No edits to repo source code, tree verdicts, or GPU dispatch/pushes. "
         "Only save the requested concise note (and for `strategy`, NAS literature cache/cards). "
@@ -268,6 +282,7 @@ def advisory_prompt(
         "{mission_block}"
         "{summary_block}\n\n"
         + stage_body
+        + "\nLanguage rule: Write all human-facing prose, motivations, hypotheses, and review notes in Simplified Chinese (简体中文), keeping technical acronyms/metrics (`OOF`, `BAcc`, `AUROC`, `NLL`, `Stage-A/B`), `node_id`s, and `Implementation: core|routine` tags in English."
         + "\nWrite one concise UTF-8 note (up to 650 words) to NAS at `{dest}` (if running from Mac without "
           "NAS mounted directly, output ONLY the concise note as your final response and the daemon will "
           "atomically save it to NAS). Never store project files on Mac."
@@ -282,6 +297,14 @@ def advisory_prompt(
         run_ids=", ".join(r.get("run_id", "") for r in runs),
         **rt
     )
+    if human_directives_block:
+        rendered = (
+            "### BINDING HUMAN-IN-THE-LOOP (HITL) DIRECTIVES (HIGHEST PRIORITY)\n"
+            + human_directives_block.strip()
+            + "\n\n"
+            + rendered
+        )
+    return rendered
 
 
 if __name__ == "__main__":

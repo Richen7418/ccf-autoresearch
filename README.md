@@ -1,7 +1,7 @@
-# ccf-autoresearch (`v1.0.1`)
+# ccf-autoresearch (`v1.1.0`)
 
 **CCF-A 顶会级自主科研迭代 Skill（CV / Multimodal / ML Algorithms）**  
-*An event-driven, zero-token-wait autonomous research skill for Codex CLI targeting CCF-A venues (CVPR, ICCV, ECCV, NeurIPS, ICML, ICLR, AAAI, TPAMI, ACM MM).*
+*An event-driven, zero-token-wait autonomous research & HITL workbench skill for Codex CLI targeting CCF-A venues (CVPR, ICCV, ECCV, NeurIPS, ICML, ICLR, AAAI, TPAMI, ACM MM).*
 
 ---
 
@@ -23,7 +23,9 @@
   - 🟢 `economy`（省钱档） / 🔵 `balanced`（均衡档） / 🟣 `research-max`（科研旗舰档）；
   - 全档位已消除冗余 `analysis` 与独立 `design` 回合，合并 `explore + idea` 为单一 `strategy` 回合，引入 **0-Token Python 自动录入证据包 + 纯 Baseline 0-Token 快通 + 分级 `critic_light`**，单波冷启动次数压缩至 2–3 次（节省 50%–75% Token），且通宵无人值守默认标准 `service_tier`（省去 33%–50% 加速溢价），含会话级缓存的 `ultra -> max -> xhigh -> high -> medium -> low` 自动降级阶梯。
 - **零 Token 自治看门狗与分级故障守卫**：双信号卡死检测（日志静默 + GPU 利用率 ≤ 2% 连续确认）、Silent NaN/Inf 熔断、排队自动续排退避、Codex 超时自动重试、评测文件 SHA256 与 GPU 配额事后硬熔断；自动修复严格限定于已验证的 Stage-A 普通工程故障（跨替换 `run_id` 仍按节点计次，默认上限 2 次），OOM、评测/数据泄漏风险、Stage-B 故障、数值发散与卡死均先做只读诊断并暂停等人审批。
-- **零 Token 邮件自提醒 + 可选 Mac 桌面提醒（`v1.0.1` 新增）**：控制节点内置纯标准库 SMTP 自提醒（`scripts/notify_email.py`，支持 QQ 邮箱 SSL 465 / 通用 SMTP），合盖休眠或外出时也能手机秒收需人工确认、异常中断、到达预算与正常收工汇总邮件；可选叠加 macOS 本地桌面弹窗守护（`scripts/attention_mac.py`）。
+- **零 Token 邮件自提醒 + 可选 Mac 桌面提醒**：控制节点内置纯标准库 SMTP 自提醒（`scripts/notify_email.py`，支持 QQ 邮箱 SSL 465 自动重试 3 次与 587 STARTTLS 回退），合盖休眠或外出时也能手机秒收需人工确认、异常中断、到达预算与正常收工汇总邮件；可选叠加 macOS 本地桌面弹窗守护（`scripts/attention_mac.py`）。
+- **交互式探索树 & HITL 闭环工作台 + 底部候选方法池（`v1.1.0` 新增）**：零构建零外网依赖的纯 Python Web 工作台（`scripts/web_ui.py` + `ui/`），支持左→右 / 上→下探索树拖拽缩放、多节点方案与诊断切片横向对比、纵向训练曲线、底部全宽 **Reserve Pool（候选方法池）** 停靠栏一键 **「设为探索方向」** 提拔并写入 `.autoresearch/human_directives.json`，下一波 Critic / Strategy / Builder 自动最高优先级注入。
+- **三层中文化 + 低成本旁路批量翻译（`v1.1.0` 新增）**：新波次源头直出简体中文（0 额外 Token）；历史英文项目支持工作台一键或命令行 `scripts/translate_zh.py` 调用 `gpt-6.3-astra (low)` 批量翻译并永久缓存至 `.autoresearch/zh_cache.json`（不改原始 `tree.json`），界面内置「中文 / 原文」0-Token 即时切换。
 - **GitHub 策展同步（不污染 `main`）**：通过 NAS 临时 `git worktree` 自动把 `TREE.md`（Mermaid 方案树）、`PROTOCOL.md`、`EXPERIMENTS.md`、`DECISIONS.md` 同步到专用分支 `research/log`。
 
 ---
@@ -42,15 +44,25 @@ ccf-autoresearch/
 │   └── gatekeeper-critic.md          # 独立 Area Chair 审稿人与 7 路裁决协议
 ├── scripts/
 │   ├── nas_bridge.py                 # 零依赖 NAS 直挂 / SSH 透明读写桥
-│   ├── research_state.py             # 状态机、任务书校验、硬门禁与 GitHub 策展渲染
-│   ├── research_daemon.py            # 事件驱动 0-Token 外层守护进程、看门狗与邮件钩子
-│   ├── reasoning_profiles.py         # 三档动态推理路由预设（省 Token 优化版）
+│   ├── research_state.py             # 状态机、任务书校验、HITL 指令、硬门禁与 GitHub 策展渲染
+│   ├── research_daemon.py            # 事件驱动 0-Token 守护进程、派发前恢复、看门狗与邮件钩子
+│   ├── reasoning_profiles.py         # 三档动态推理路由预设（省 Token 优化版 + HITL 触发）
 │   ├── lit_search.py                 # arXiv / S2 / OpenAlex / OpenReview / GitHub 检索工具
-│   ├── notify_email.py               # 零依赖 QQ 邮箱 / SMTP 自提醒与事件去重工具
+│   ├── web_ui.py                     # 零依赖探索树可视化与 HITL Web 工作台后端
+│   ├── translate_zh.py               # `low` 档低成本批量中文翻译 + SHA256 旁路缓存
+│   ├── convex_logistic.py            # Stage-A 小规模凸逻辑回归二阶牛顿精修工具
+│   ├── notify_email.py               # 零依赖 QQ 邮箱 / SMTP 自提醒（3 次重试 + 587 回退）
 │   ├── check_attention.py            # 只读守护状态快照分类器（0 Token）
 │   └── attention_mac.py              # 可选 macOS 本地 launchd 决策提醒守护
+├── ui/
+│   ├── index.html                    # 中文科研工作台主界面 + 底部候选方法池停靠栏
+│   ├── styles.css                    # 浅色/深色主题样式（零外部 CDN）
+│   └── app.js                        # 交互式 SVG 方案树、切片对比、HITL 控制与中/原切换
 ├── tests/
-│   └── test_decision_guards.py       # 故障守卫、邮件脱敏去重与提醒兼容性单测
+│   ├── test_decision_guards.py       # 故障守卫、邮件重试脱敏去重与提醒兼容性单测
+│   ├── test_precision_repair.py      # 凸优化残差精修守卫单测
+│   ├── test_predispatch.py           # 派发前无提交回执与同波恢复单测
+│   └── test_web_ui_hitl.py           # Web UI 鉴权、HITL 闭环与批量翻译缓存单测
 └── examples/
     └── cluster.example.json          # GPU 集群与 NAS 配置示例（无隐私信息）
 ```
@@ -163,6 +175,18 @@ python3 ~/.codex/skills/ccf-autoresearch/scripts/research_daemon.py \
 
 *(默认使用标准 `service_tier=""` 节省通宵挂机成本，交互调试需要加速时可加 `--service-tier priority`；查看三档精简路由配置：`python3 ~/.codex/skills/ccf-autoresearch/scripts/reasoning_profiles.py`；仅做一次模拟三审稿人 + AC 评审可加 `--final-review-only`。)*
 
+### Phase 2（可选）：打开交互式方案树 & HITL 科研工作台
+
+```bash
+# 方式 1：在 macOS 本机直接打开（自动通过 SSH 批量读取远端 NAS，无需手动开隧道）
+python3 ~/.codex/skills/ccf-autoresearch/scripts/web_ui.py --projects-root /mnt/nas/projects --open
+
+# 方式 2：在直挂 NAS 的 Linux 控制节点运行（支持 --host 0.0.0.0 --token <口令> 局域网访问）
+python3 ~/.codex/skills/ccf-autoresearch/scripts/web_ui.py --projects-root /mnt/nas/projects --host 127.0.0.1 --port 8765
+```
+
+- 点击顶部 **「🌐 翻译中文」** 或运行 `python3 scripts/translate_zh.py --project-dir /mnt/nas/projects/my_project` 可使用 `gpt-6.3-astra` (`low`) 将历史英文节点一次性翻译并永久缓存到 `.autoresearch/zh_cache.json`。
+
 ---
 
 ## 三档动态推理算力路由（省 Token 优化版） / Reasoning Compute Tiers
@@ -181,6 +205,17 @@ python3 ~/.codex/skills/ccf-autoresearch/scripts/research_daemon.py \
 ---
 
 ## 更新日志 / Changelog
+
+### `v1.1.0`
+- **交互式方案树与 HITL 闭环科研工作台（`scripts/web_ui.py`, `ui/`）**：
+  - 零外部依赖的 `ThreadingHTTPServer` 后端 + 浅色/深色静态前端，支持单项目与多项目根路径（`--projects-root`）切换、macOS SSH 单次批量读取与 `--token` 口令鉴权；
+  - 交互式 SVG 方案树（左→右 / 上→下切换、拖拽缩放、筛选搜索、`Stage-A → Stage-B` 与回炉连线）、多维切片对比表与柱状图、纵向 `run_history` 曲线、`reviews/*.md` 与灵感卡阅读；
+  - 页面最底部全宽 **候选方法池（Reserve Pool）** 停靠栏，支持一键 **「设为探索方向」** 提拔并写入 `.autoresearch/human_directives.json`，下一波 Critic / Strategy / Builder 自动最高优先级注入。
+- **三层中文化与 `low` 档永久旁路缓存（`scripts/translate_zh.py`）**：
+  - 新波次提示词直出简体中文；工作台静态词典中文化与「中文 / 原文」0-Token 即时切换；历史英文节点一键 `gpt-6.3-astra (low)` 批量翻译并缓存到 `.autoresearch/zh_cache.json`。
+- **同波派发前恢复与邮件重试加固（`scripts/research_daemon.py`, `scripts/notify_email.py`, `scripts/convex_logistic.py`）**：
+  - 新增 `CCF_NO_DISPATCH` 结构化无派发回执与同波有限次修复/备选切换；
+  - QQ/SMTP 自提醒升级为 3 次自动重试（`3s` / `10s` 退避）+ `465 → 587 STARTTLS` 端口自动回退；新增 `test_predispatch.py`、`test_precision_repair.py` 与 `test_web_ui_hitl.py` 单测套件。
 
 ### `v1.0.1`
 - **零 Token 邮件自提醒 (`scripts/notify_email.py`)**：新增零第三方依赖的 SMTP/QQ 邮箱自提醒（支持 SSL 465 / STARTTLS 587），接入 `research_daemon.py` 全部暂停、安全拦截、`REFRAME` 发现、异常中断、到达预算与正常收工出口，带 `event_id` 去重、密码脱敏与 `--check` / `--test` / `--watch` 模式。

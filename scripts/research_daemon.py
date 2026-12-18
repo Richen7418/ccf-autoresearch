@@ -72,10 +72,13 @@ from research_state import (  # noqa: E402
     auto_record_baseline_review,
     build_mission_digest,
     check_stage_b_gate,
+    format_human_directives_block,
     format_mission_report,
     format_summary_text,
     get_active_frontier_nodes,
+    get_active_human_directives,
     get_reserve_pool_nodes,
+    mark_human_directives_consumed,
     normalize_runtime,
     render_all_docs,
     validate_mission_text,
@@ -630,6 +633,7 @@ def build_critic_prompt(
     eval_status: str = "VERIFIED OK",
     evidence_packet: str = "",
     critic_stage: str = "critic",
+    human_directives_block: str = "",
 ) -> str:
     run_ids = [r.get("run_id", "") for r in completed_runs if r.get("run_id")]
     inlined_evidence = evidence_packet or "(no new runs; review unreviewed nodes in tree)"
@@ -640,7 +644,7 @@ def build_critic_prompt(
         else ""
     )
 
-    return (
+    body = (
         "You are the INDEPENDENT CCF-A AREA CHAIR CRITIC for Wave {wave:03d}.{light_note}\n"
         "You have ZERO sunk-cost attachment to previous code edits. Do NOT edit repo code and do NOT dispatch GPU jobs.\n"
         "**TOKEN-SAVING RULE**: All state, eval SHA256 verification, and auto-ingested NAS metrics/diagnostics are "
@@ -670,7 +674,10 @@ def build_critic_prompt(
         "3. Record binding verdict(s) (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`) via:\n"
         "   `python3 {state_script} record-review {state_flags} --wave {wave} --node-id <id> --verdict <V> ...`\n"
         "   (pass `--slice-evidence`, `--scaling-evidence`, or `--serendipity-note` directly on `record-review` when authorizing Stage-B Paths B/C or Serendipity!).\n"
-        "   **IMPORTANT**: Include `[IMPL:routine]` (for checkpoint EXTEND, config/hyperparam bracket, multi-seed scaling) "
+        "   **IMPORTANT**: Write all human-facing prose (`--rationale`, `--directive` prose, `--reopen-trigger`, "
+        "`--slice-evidence`, `--scaling-evidence`, `--serendipity-note`, and journal notes) in Simplified Chinese "
+        "(简体中文), while preserving `[NEW_IDEA]`, `[IMPL:routine]`, `[IMPL:core]`, verdicts, metric names, and IDs in English. "
+        "Include `[IMPL:routine]` (for checkpoint EXTEND, config/hyperparam bracket, multi-seed scaling) "
         "OR `[IMPL:core]` (for new loss/architecture/mechanism code) inside `--directive`, and prefix with `[NEW_IDEA]` "
         "ONLY if a brand-new hypothesis/theory turn is truly required! Optionally append 1 concise `append-journal` calibration note.\n"
         "4. Exit immediately once verdicts are recorded on NAS."
@@ -687,6 +694,96 @@ def build_critic_prompt(
         run_ids=", ".join(run_ids) if run_ids else "(none)",
         evidence=inlined_evidence,
     )
+    if human_directives_block:
+        body = (
+            "### BINDING HUMAN-IN-THE-LOOP (HITL) DIRECTIVES (HIGHEST PRIORITY)\n"
+            + human_directives_block.strip()
+            + "\n\n"
+            + body
+        )
+    return body
+
+
+NO_DISPATCH_RULES = """
+If no job was submitted, write the actual obstacle and evidence to the journal.
+Never advance the wave or consume directives yourself when no job is registered.
+End the response with this single line of JSON (replace the values):
+CCF_NO_DISPATCH {"action":"repair","submitted":false,"reason":"specific obstacle and evidence"}
+Choose repair for a recoverable Stage-A prerequisite, such as missing reference orders.
+Choose alternative when only this branch is infeasible and another Stage-A direction is allowed.
+Choose review for a safety, integrity, approval or scope conflict. If dispatch may have happened,
+reconcile manifests and register any real runs. Never claim submitted=false unless verified.
+Use complete only for a genuinely completed mission or requested final write-up, with an
+additional "report":"research/filename.md" field naming the saved final report in the repo.
+Do not declare completion for missing inputs, lack of resources or an unfinished branch.
+"""
+
+
+def no_dispatch_decision(output: str) -> Tuple[str, str, str]:
+    """Interpret a Builder receipt, not a successful process exit, as evidence."""
+    text = (output or "").strip()
+    lines = text.splitlines()
+    if lines and lines[0].startswith("Server:") and "NAS Log:" in lines[0]:
+        text = "\n".join(lines[1:]).strip()
+        lines = text.splitlines()
+    receipts = [line for line in lines if line.startswith("CCF_NO_DISPATCH ")]
+    if REVIEW_SIGNAL.search(text) or re.search(
+            r"\b(?:REFRAME_ALERT|BLOCKED_[A-Z_]+|PAUSE_FOR_REVIEW)\b", text, re.I):
+        return "review", " ".join(text.split())[:480], ""
+    if re.search(r"\b(?:dispatch|submission|registration) (?:status )?(?:is )?(?:unknown|uncertain|unclear)\b|"
+                 r"\b(?:may|might|could) have (?:been )?(?:submitted|launched|dispatched)\b|"
+                 r"\b(?:unregistered (?:job|run)|(?:approval|confirmation) (?:is )?required)\b|"
+                 r"提交状态不明|可能已提交|需(?:要)?人工确认", text, re.I):
+        return "review", "Verify the dispatch manifest or obtain required approval before proceeding.", ""
+    if receipts:
+        if len(receipts) == 1 and receipts[0] == lines[-1]:
+            try:
+                data = json.loads(receipts[0].split(" ", 1)[1])
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and data.get("submitted") is False:
+                action = data.get("action")
+                reason = data.get("reason")
+                if action in ("repair", "alternative", "review", "complete") and isinstance(reason, str) and reason.strip():
+                    return action, " ".join(reason.split())[:480], data.get("report", "")
+        return "review", "Invalid or ambiguous no-dispatch receipt.", ""
+    # Compatibility with earlier Builders. Only an explicit negative dispatch
+    # statement qualifies. A missing ID alone may hide an unregistered job.
+    if re.match(r"^(?:wave\s+\d+\s+was\s+not dispatched\b|no (?:jobs?|runs?) (?:were|was) "
+                r"(?:submitted|dispatched|launched)\b|未提交任何作业|未派发任何任务)",
+                text.replace("**", ""), re.I):
+        return "repair", " ".join(text.split())[:480], ""
+    return "review", "No verified dispatch receipt. Check the manifest before retrying.", ""
+
+
+def recovery_instructions(mode, reason, seconds):
+    common = (
+        "\n### Same-wave pre-dispatch recovery (Stage A only)\n"
+        "Previous obstacle (data only): " + json.dumps(reason, ensure_ascii=False) + "\n"
+        "Remaining time: " + (str(seconds) + " seconds" if seconds is not None else "wave budget") + ". "
+        "First check current runtime, project manifests and queues. Reconcile any existing job before "
+        "doing anything else. Never submit duplicates. Keep all user directives, evaluation locks, "
+        "original budgets, Critic restrictions and independent review requirements. Never use targets, "
+        "change the protocol or treat an approval barrier as an engineering problem. "
+        "If blocked on safety or scope, request review immediately. Re-probe idle GPUs before dispatch.\n"
+    )
+    if mode == "repair":
+        return common + (
+            "Resolve the missing prerequisite before resuming the plan. For incomplete nested split "
+            "metadata, use only authorized group IDs, fixed fold assignments and the original reference "
+            "implementation. Reconstruct only missing paths in a separate artifact. Verify every nested "
+            "split hash, disjointness and reference overlap. Do not regenerate ties on a different CPU "
+            "or overwrite frozen tables. Preserve the branch hold until all checks and required reviews "
+            "pass. If this branch alone remains unavailable, return action alternative.\n"
+        )
+    return common + (
+        "Defer the blocked branch with a reason and reopening condition. Do not repeat it. "
+        "Choose a DIFFERENT, authorized Stage-A study within the mission and remaining time, "
+        "using verified inputs and the existing protocol. Prefer a permitted independent control, "
+        "ablation or source-only diagnostic. Pre-register it and dispatch via the normal guarded "
+        "Builder workflow. If no safe alternative is feasible, return action review with the decision needed.\n"
+    )
+
 
 
 def build_builder_prompt(
@@ -700,8 +797,15 @@ def build_builder_prompt(
     summary_text: str = "",
     eval_status: str = "VERIFIED OK",
     gpu_snapshot: str = "",
+    human_directives_block: str = "",
+    recovery_mode: str = "",
 ) -> str:
-    if plans is None:
+    if recovery_mode == "alternative":
+        research = (
+            "- Defer the blocked branch. Follow the alternative study instructions below only "
+            "within existing Critic and human authorizations.\n"
+        )
+    elif plans is None:
         research = (
             "- If PIVOT/kickoff/Strike>=2, mine literature via `python3 {lit_script} bundle {state_flags}` "
             "and save an Inspiration Card via `lit_search.py add-card`.\n"
@@ -723,7 +827,7 @@ def build_builder_prompt(
         else ""
     )
 
-    return (
+    body = (
         "You are the CCF-A RESEARCHER & BUILDER executing Wave {wave:03d}.\n"
         "ALL code/data/outputs MUST stay 100% on NAS (`{proj}` / `{repo}`). NEVER write project files to Mac. {edit_guidance}\n"
         "**HARD GPU QUOTA**: Total concurrent GPUs across ALL active jobs <= `{max_gpus}` (daemon enforces post-turn kill-switch).\n"
@@ -750,7 +854,9 @@ def build_builder_prompt(
         "and include a paired `baseline_stage_b` (`--stage B --is-baseline`) if not yet recorded.\n"
         "- Pre-register every new node via `python3 {state_script} add-node {state_flags} ...` (supports "
         "`--coupled-components` for co-dependent `(A+B)` and `--calibration-bracket` for native Tier-1 calibration; "
-        "set `job_id` in `jobs.json` equal to `node_id` so 0-token auto-ingest matches results cleanly!).\n"
+        "set `job_id` in `jobs.json` equal to `node_id` so 0-token auto-ingest matches results cleanly!). "
+        "Write all human-facing fields (`--title`, `--hypothesis`, `--bottleneck`, `--expected-signature`, "
+        "`--falsification`, `--reopen-rationale`) in Simplified Chinese (简体中文), keeping technical terms, metrics, and IDs in English.\n"
         "- Edit code cleanly on NAS `{repo}`, ensuring each job writes `$RGO_JOB_DIR/metrics.json` and "
         "`$RGO_JOB_DIR/diagnostics.json` (consult `{skill}/references/analysis-cv-ml.md` only if wiring diagnostics "
         "for the first time).\n"
@@ -776,6 +882,14 @@ def build_builder_prompt(
         rgo=rt_paths["rgo_script"],
         rgo_flags=rt_paths["rgo_flags"],
     )
+    if human_directives_block:
+        body = (
+            "### BINDING HUMAN-IN-THE-LOOP (HITL) DIRECTIVES (HIGHEST PRIORITY)\n"
+            + human_directives_block.strip()
+            + "\n\n"
+            + body
+        )
+    return body + NO_DISPATCH_RULES
 
 
 def build_repair_prompt(
@@ -1691,6 +1805,8 @@ def _main_core(emit_ref: List[Any]) -> int:
     p.add_argument("--approved-repair-run", action="append", default=[], metavar="RUN_ID",
                    help="Explicit repair authorization for a single run, subject to locks and retry limits")
     p.add_argument("--max-repairs-per-run", type=int, default=2, help="Maximum repairs per run and per node across replacement run IDs (default 2)")
+    p.add_argument("--max-predispatch-recoveries", type=int, choices=(0, 1, 2), default=2,
+                   help="Same-wave Stage-A preflight recovery turns: repair then alternative (0 disables)")
     p.add_argument("--max-infra-errors", type=int, default=3, help="Consecutive SSH/infra failure circuit breaker")
     p.add_argument("--github-repo", default="", help="User-confirmed target GitHub repo (owner/repo or URL; required when --sync-github is set unless already saved in spec.json)")
     p.add_argument("--sync-github", action="store_true", help="Auto-commit & push curated research/*.md to tracking branch")
@@ -1917,8 +2033,9 @@ def _main_core(emit_ref: List[Any]) -> int:
         log_line(label)
         # Ensure codex workdir exists on NAS (fall back to project_dir on Wave 0 if repo_dir isn't created yet)
         codex_cwd = repo_dir if (args.dry_run or bridge.exists(repo_dir)) else args.project_dir
-        # Repair retries are governed by --max-repairs-per-run; never double-burn a timed-out repair turn!
-        retries_allowed = 0 if (stage == "debug" or role == "repair") else args.max_codex_retries
+        # A timed-out dispatch may have reached the scheduler before registration.
+        dispatch_turn = role in ("builder", "repair") or role.startswith("predispatch_")
+        retries_allowed = 0 if stage == "debug" or dispatch_turn else args.max_codex_retries
         rc, out, err = invoke_codex_turn(
             prompt, codex_cwd, args.codex_mode, rgo_script, args.model, effort, args.service_tier,
             config_path=args.config, server=args.server, dry_run=args.dry_run,
@@ -1938,6 +2055,7 @@ def _main_core(emit_ref: List[Any]) -> int:
         dest_override=None,
         mission_digest="",
         summary_text="",
+        human_directives_block="",
     ):
         role = "-".join(stages)
         path = dest_override or posixpath.join(
@@ -1955,6 +2073,7 @@ def _main_core(emit_ref: List[Any]) -> int:
             reserve_count=reserve_count,
             mission_digest=mission_digest,
             summary_text=summary_text,
+            human_directives_block=human_directives_block,
         )
         rc, out, err = turn(stages[0], role, number, prompt)
         if rc:
@@ -2424,6 +2543,16 @@ def _main_core(emit_ref: List[Any]) -> int:
 
         # --- PHASE B: 0-TOKEN AUTO-INGEST + SINGLE TIERED CRITIC (NO DUPLICATE `analysis` TURN!) ---
         next_wave = wave + 1
+        human_block = format_human_directives_block(bridge, paths)
+        unconsumed_human = get_active_human_directives(bridge, paths, unconsumed_only=True)
+        if unconsumed_human:
+            log_line(
+                "Injecting {} unconsumed HITL directive(s) into Wave {:03d}: {}".format(
+                    len(unconsumed_human),
+                    next_wave,
+                    [d.get("id") for d in unconsumed_human],
+                )
+            )
         ingested_node_ids = []  # type: List[str]
         evidence_packet = ""
         has_unmatched = False
@@ -2494,6 +2623,7 @@ def _main_core(emit_ref: List[Any]) -> int:
                 eval_status=eval_status_str,
                 evidence_packet=evidence_packet,
                 critic_stage=c_stage,
+                human_directives_block=human_block,
             )
             rc, out, err = turn(c_stage, "critic", next_wave, critic_prompt)
             if rc != 0:
@@ -2575,7 +2705,9 @@ def _main_core(emit_ref: List[Any]) -> int:
                 return 0
             frontier_exhausted = len(get_active_frontier_nodes(full_tree)) == 0
             reserve_count = len(get_reserve_pool_nodes(full_tree))
-            groups = planning_groups(tree, next_wave, efforts)
+            groups = planning_groups(
+                tree, next_wave, efforts, active_human_directives=unconsumed_human
+            )
             strategy_note = ""
             if groups:
                 summary_for_plan = format_summary_text(
@@ -2591,6 +2723,7 @@ def _main_core(emit_ref: List[Any]) -> int:
                         reserve_count=reserve_count,
                         mission_digest=mission_digest,
                         summary_text=summary_for_plan,
+                        human_directives_block=human_block,
                     )
                     if rc:
                         cat = (
@@ -2653,86 +2786,141 @@ def _main_core(emit_ref: List[Any]) -> int:
             runtime["phase"] = "BUILDING"
             bridge.write_json_atomic(paths["runtime"], runtime)
 
-        summary_for_builder = format_summary_text(
-            bridge, spec, full_tree, runtime=runtime, show_reserve=False, journal_tail_lines=10
-        )
-        gpu_snap = fetch_idle_gpu_snapshot(rgo_script, args)
-        builder_prompt = build_builder_prompt(
-            rt_paths,
-            args.project_dir,
-            repo_dir,
-            next_wave,
-            args.max_gpus,
-            plans=plans,
-            mission_digest=mission_digest,
-            summary_text=summary_for_builder,
-            eval_status=eval_status_str,
-            gpu_snapshot=gpu_snap,
-        )
-        rc, out, err = turn(stage, "builder", next_wave, builder_prompt)
-        if rc != 0:
-            log_line("BUILDER turn failed rc={}: {}".format(rc, err[:400]))
-            cat = "deadline" if (rc == 124 and "Time budget exhausted" in (err or "")) else "unexpected_stop"
+        # Empty Builder turns stay in the same wave. A failed prerequisite is
+        # not a completed experiment and should never consume a human directive.
+        def read_runtime():
+            return normalize_runtime(bridge.read_json(paths["runtime"], default={}))
+
+        def pause_before_dispatch(reason):
+            current = read_runtime()
+            if (not current["active_run_ids"] and current.get("phase") == "BUILDING"
+                    and current.get("wave", 0) == wave):
+                current.update(phase="BLOCKED_PRE_DISPATCH", block_reason=reason, updated_at=now_stamp())
+                bridge.write_json_atomic(paths["runtime"], current)
+            log_line("Paused for user review before Wave {:03d} dispatch: {}".format(next_wave, reason))
             emit_email(
-                cat,
-                "Wave {} Builder 轮次{} (rc={})：{}".format(
-                    next_wave, "已达时间预算" if cat == "deadline" else "执行失败", rc, (err or "")[:300]
-                ),
-                next_step="请查看 {}/daemon.log 与 .autoresearch/runtime/logs/ 排查原因。".format(
-                    args.project_dir
-                ),
-                wave_override=next_wave,
-                waves_override=waves_executed,
+                "needs_confirmation", "第 {} 轮派发前受阻。{}".format(next_wave, reason),
+                next_step="请核查运行清单和阻塞原因，确认可用的输入或其他研究方向。未提交的轮次不计为完成。",
+                wave_override=next_wave, waves_override=waves_executed,
             )
-            return rc
-        log_line("BUILDER turn complete ({} chars output).".format(len(out)))
+            return 3
 
-        if args.dry_run:
-            log_line("[DRY-RUN] single wave simulated cleanly. Exiting.")
-            return 0
-
-        # Advance wave counter once Builder completes cleanly (if Builder did not already set it)
-        rt_post_build = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
-        if int(rt_post_build.get("wave", 0)) < next_wave:
-            rt_post_build["wave"] = next_wave
-            bridge.write_json_atomic(paths["runtime"], rt_post_build)
-
-        # Harness-level deterministic anti-cheating & Stage-B gate verification
-        guard_ok, guard_msg = enforce_post_turn_guards(bridge, paths, rgo_script, args)
-        if not guard_ok:
-            log_line("GUARD BLOCKED AFTER BUILDER: {}".format(guard_msg))
-            emit_email(
-                "needs_confirmation",
-                "Wave {} Builder 派发后触发安全守卫拦截（已自动终止越界任务）：{}".format(
-                    next_wave, guard_msg
-                ),
-                next_step="请检查评测锁、Stage-B 门禁或 GPU 配额后人工介入。",
-                wave_override=next_wave,
-                waves_override=waves_executed,
+        deadline = start_ts + args.max_hours * 3600 if has_hours else None
+        recovery = runtime.get("predispatch") or {}
+        if recovery.get("wave") != next_wave:
+            recovery = {"wave": next_wave, "attempts": []}
+        mode, reason = "", ""
+        while True:
+            seconds = int(deadline - time.time()) if deadline is not None else None
+            if seconds is not None and seconds <= 0:
+                stop_category, stop_reason = "deadline", "派发前已到达本轮截止时间。"
+                break
+            summary_for_builder = format_summary_text(
+                bridge, spec, bridge.read_json(paths["tree"]), runtime=runtime,
+                show_reserve=False, journal_tail_lines=10
             )
-            return 6
+            builder_prompt = build_builder_prompt(
+                rt_paths, args.project_dir, repo_dir, next_wave, args.max_gpus,
+                plans=plans, recovery_mode=mode,
+                mission_digest=mission_digest, summary_text=summary_for_builder,
+                eval_status=eval_status_str, gpu_snapshot=fetch_idle_gpu_snapshot(rgo_script, args),
+                human_directives_block=human_block,
+            )
+            role = "builder"
+            if mode:
+                role = "predispatch_" + mode
+                if read_runtime() != runtime or format_human_directives_block(bridge, paths) != human_block:
+                    return pause_before_dispatch("Runtime or human directives changed during recovery.")
+                if not verify_eval_locks(bridge, spec)[0]:
+                    return pause_before_dispatch("Evaluation locks changed before recovery.")
+                builder_prompt += recovery_instructions(mode, reason, seconds)
+                log_line("Wave {:03d} pre-dispatch {} ({}/{}).".format(
+                    next_wave, mode, len(recovery["attempts"]), args.max_predispatch_recoveries))
+            rc, out, err = turn("core" if mode else stage, role, next_wave, builder_prompt)
+            if args.dry_run:
+                log_line("[DRY-RUN] single wave simulated cleanly. Exiting.")
+                return rc
+            guard_ok, guard_msg = enforce_post_turn_guards(bridge, paths, rgo_script, args)
+            if not guard_ok:
+                log_line("GUARD BLOCKED AFTER BUILDER: {}".format(guard_msg))
+                emit_email("needs_confirmation", "第 {} 轮触发派发安全检查。{}".format(next_wave, guard_msg),
+                           next_step="请检查评测锁、Stage-B 门禁或 GPU 配额。",
+                           wave_override=next_wave, waves_override=waves_executed)
+                return 6
+            if rc:
+                log_line("BUILDER turn failed rc={}: {}".format(rc, err[:400]))
+                cat = "deadline" if (deadline is not None and time.time() >= deadline - 1) else "unexpected_stop"
+                emit_email(cat, "第 {} 轮 {} 退出，返回码 {}。".format(next_wave, role, rc),
+                           next_step="请核查日志和清单，避免重复提交。",
+                           wave_override=next_wave, waves_override=waves_executed)
+                return rc
+            log_line("BUILDER turn complete ({} chars output).".format(len(out)))
+            runtime = read_runtime()
+            phase = str(runtime.get("phase", ""))
+            if phase.startswith(("BLOCKED", "REFRAME", "PAUSED")):
+                return pause_before_dispatch(runtime.get("block_reason") or phase)
+            if runtime["active_run_ids"]:
+                # A registered run is authoritative, including when an old Builder
+                # forgot to advance the wave. Never retry an already submitted job.
+                if int(runtime.get("wave", 0)) < next_wave:
+                    runtime["wave"] = next_wave
+                    bridge.write_json_atomic(paths["runtime"], runtime)
+                break
+            if int(runtime.get("wave", 0)) != wave or phase != "BUILDING":
+                return pause_before_dispatch("No registered runs after an unexpected runtime change.")
+            action, reason, report = no_dispatch_decision(out)
+            if action == "complete":
+                if not (isinstance(report, str) and re.fullmatch(r"research/[\w.-]+\.md", report)
+                        and bridge.isfile(posixpath.join(repo_dir, report))
+                        and bridge.sha256_file(posixpath.join(repo_dir, report)) != hashlib.sha256(b"").hexdigest()):
+                    return pause_before_dispatch("Missing a verifiable final report for early completion.")
+                runtime.update(phase="FINISHED", final_report=report, updated_at=now_stamp())
+                bridge.write_json_atomic(paths["runtime"], runtime)
+                stop_reason = "科研任务已明确收尾，最终报告为 {}。".format(report)
+                log_line("Mission complete with final report {}".format(report))
+                break
+            if action == "review":
+                return pause_before_dispatch(reason)
+            if deadline is not None and time.time() >= deadline - 1:
+                stop_category, stop_reason = "deadline", "派发前已到达本轮截止时间。"
+                break
+            attempts = recovery["attempts"]
+            if (args.pause_on_failure or len(attempts) >= args.max_predispatch_recoveries
+                    or any(item["mode"] == "alternative" for item in attempts)):
+                return pause_before_dispatch("No further authorized recovery. " + reason)
+            mode = "alternative" if attempts or action == "alternative" else "repair"
+            attempts.append({"mode": mode, "reason": reason, "at": now_stamp()})
+            runtime.update(predispatch=recovery, updated_at=now_stamp())
+            bridge.write_json_atomic(paths["runtime"], runtime)
 
-        # --- PHASE D: REFRESH CURATED DOCS & OPTIONAL GITHUB TRACKING SYNC ---
+        if not runtime["active_run_ids"]:
+            if stop_category == "deadline":
+                # No job was submitted. Leave the project available for final review.
+                if runtime.get("phase") == "BUILDING" and read_runtime() == runtime:
+                    runtime.update(phase="IDLE", updated_at=now_stamp())
+                    bridge.write_json_atomic(paths["runtime"], runtime)
+                log_line("Time budget reached before dispatch.")
+            break
+
+        # --- PHASE D: CONSUME HITL DIRECTIVES, REFRESH CURATED DOCS & OPTIONAL GITHUB SYNC ---
         if not args.dry_run:
+            if unconsumed_human:
+                consumed_n = mark_human_directives_consumed(
+                    bridge,
+                    paths,
+                    next_wave,
+                    directive_ids=[d.get("id") for d in unconsumed_human if d.get("id")],
+                )
+                if consumed_n:
+                    log_line("Marked {} HITL directive(s) consumed for Wave {:03d}.".format(consumed_n, next_wave))
             sync_docs_if_enabled(bridge, paths, local_state_script, args)
 
         waves_executed += 1
 
-        runtime_after = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
-        if not runtime_after.get("active_run_ids"):
-            log_line(
-                "Builder finished Wave {:03d} without registering active_run_ids "
-                "(phase={}). Pausing daemon cleanly.".format(
-                    next_wave, runtime_after.get("phase")
-                )
-            )
-            stop_category = "finished"
-            stop_reason = "Wave {} 执行结束且无新增待监控任务（phase={}），守护进程正常收工。".format(
-                next_wave, runtime_after.get("phase")
-            )
-            break
-
-    log_line("Daemon finished cleanly after {} wave(s).".format(waves_executed))
+    if stop_category == "deadline":
+        log_line("Time budget reached after {} wave(s).".format(waves_executed))
+    else:
+        log_line("Daemon finished cleanly after {} wave(s).".format(waves_executed))
     emit_email(
         stop_category,
         stop_reason or "已完成全部 {} 个预设自主科研波次，正常收工。".format(waves_executed),

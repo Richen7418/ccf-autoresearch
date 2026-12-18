@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CCF-A Autoresearch · 探索树与 HITL 科研工作台</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-name">CCF-A Autoresearch</span>
+        </div>
+        <div class="project-picker">
+          <select id="projectSelect" title="切换研究项目"></select>
+          <span id="modeBadge" class="pill pill-muted">连接中…</span>
+        </div>
+      </div>
+
+      <div id="kpiStrip" class="kpi-strip">
+        <div class="kpi-pill"><span class="kpi-k">波次</span><strong id="kpiWave">-</strong></div>
+        <div class="kpi-pill"><span class="kpi-k">运行态</span><strong id="kpiPhase">-</strong></div>
+        <div class="kpi-pill kpi-champ" id="kpiChampBox" title="点击定位最优节点"><span class="kpi-k">最优指标</span><strong id="kpiChamp">-</strong></div>
+        <div class="kpi-pill"><span class="kpi-k">活跃前沿</span><strong id="kpiFrontier">-</strong></div>
+        <div class="kpi-pill"><span class="kpi-k">待执行 HITL</span><strong id="kpiHitl">0</strong></div>
+        <div class="kpi-pill" id="kpiLockBox"><span class="kpi-k">评测锁</span><strong id="kpiLock">-</strong></div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btnTranslateZh" class="btn btn-ghost btn-sm" title="用 Codex 6.3-astra (low 档) 批量翻译未中文化的英文节点并永久缓存到 NAS">🌐 翻译中文 (<span id="untranslatedCount">0</span>)</button>
+        <button id="btnLangMode" class="btn btn-ghost btn-sm" title="在简体中文译文与英文原文间即时切换（0 Token）">显示：中文</button>
+        <button id="btnGlobalHitl" class="btn btn-primary btn-sm">+ 全局指导</button>
+        <button id="btnOpenCompare" class="btn btn-ghost btn-sm">横向对比 (<span id="compareCount">0</span>)</button>
+        <button id="btnDocs" class="btn btn-ghost btn-sm">任务书/日志</button>
+        <label class="toggle-chip" title="每 15 秒自动同步 NAS 最新状态">
+          <input id="autoRefreshChk" type="checkbox" checked />
+          <span>15s 自动刷新</span>
+        </label>
+        <button id="btnRefresh" class="btn btn-ghost btn-sm" title="立即刷新">↻ 刷新</button>
+        <button id="btnTheme" class="btn btn-ghost btn-sm" title="切换浅色 / 深色主题">◐</button>
+      </div>
+    </header>
+
+    <!-- Runtime Alert Banner (shown only on REFRAME_ALERT or BLOCKED_*) -->
+    <div id="alertBanner" class="alert-banner hidden">
+      <div class="alert-banner-text">
+        <span id="alertBadge" class="badge badge-warn">ALERT</span>
+        <span id="alertMessage"></span>
+      </div>
+      <div class="alert-banner-actions">
+        <button id="btnResolveAlert" class="btn btn-primary btn-sm">处理 / 放行继续</button>
+      </div>
+    </div>
+
+    <!-- Main Split Workspace -->
+    <main id="workspace" class="workspace">
+      <!-- Left: Interactive Solution Tree Canvas -->
+      <section id="treePane" class="tree-pane">
+        <div class="canvas-toolbar">
+          <div class="toolbar-group">
+            <div class="seg-group" role="group" aria-label="树方向">
+              <button id="btnLayoutLR" class="seg-btn active" data-layout="LR">左→右</button>
+              <button id="btnLayoutTB" class="seg-btn" data-layout="TB">上→下</button>
+            </div>
+            <button id="btnFit" class="btn btn-ghost btn-xs">适应画布</button>
+            <button id="btnLocateChamp" class="btn btn-ghost btn-xs">定位冠军</button>
+          </div>
+
+          <div class="toolbar-group filter-group" id="treeFilters">
+            <button class="filter-chip active" data-filter="all">全部</button>
+            <button class="filter-chip" data-filter="frontier">活跃前沿</button>
+            <button class="filter-chip" data-filter="stage_b">Stage B</button>
+            <button class="filter-chip" data-filter="keep">保留/冠军</button>
+            <button class="filter-chip" data-filter="hide_pruned">隐藏已剪枝</button>
+          </div>
+
+          <div class="toolbar-group">
+            <input id="nodeSearch" class="search-input" type="search" placeholder="搜索节点 / 假设…" />
+            <div class="zoom-controls">
+              <button id="btnZoomOut" class="btn btn-ghost btn-xs">－</button>
+              <span id="zoomLabel" class="zoom-label">100%</span>
+              <button id="btnZoomIn" class="btn btn-ghost btn-xs">＋</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="canvasHost" class="canvas-host">
+          <svg id="treeSvg" class="tree-svg">
+            <defs>
+              <marker id="arrowDefault" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" class="arrow-fill-default" />
+              </marker>
+              <marker id="arrowRevisit" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" class="arrow-fill-revisit" />
+              </marker>
+              <marker id="arrowStageB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" class="arrow-fill-stageb" />
+              </marker>
+            </defs>
+            <g id="treeViewport">
+              <g id="edgesLayer"></g>
+              <g id="nodesLayer"></g>
+            </g>
+          </svg>
+
+          <div id="canvasEmpty" class="empty-state hidden">
+            当前项目尚无探索树节点。请先初始化项目并运行 Baseline。
+          </div>
+
+          <div class="canvas-legend">
+            <span><i class="dot dot-keep"></i>保留/完成</span>
+            <span><i class="dot dot-active"></i>待运行/探索中</span>
+            <span><i class="dot dot-revisit"></i>回炉重探</span>
+            <span><i class="dot dot-parked"></i>候选池</span>
+            <span><i class="dot dot-pruned"></i>已剪枝/Pivot</span>
+            <span><i class="dot dot-crash"></i>异常</span>
+            <span class="legend-line"><i class="line-stageb"></i>Stage-A 支撑</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Vertical Draggable Splitter -->
+      <div id="vSplitter" class="v-splitter" title="拖动调整左右面板宽度"></div>
+
+      <!-- Right: Node Inspector & HITL Control Drawer -->
+      <aside id="inspectorPane" class="inspector-pane">
+        <div class="tab-bar">
+          <button class="tab-btn active" data-tab="overview">方案与对比</button>
+          <button class="tab-btn" data-tab="critic">Critic 与文献</button>
+          <button class="tab-btn" data-tab="compare">横向对比 (<span id="compareTabCount">0</span>)</button>
+          <button class="tab-btn" data-tab="hitl">HITL 指导 (<span id="hitlTabCount">0</span>)</button>
+        </div>
+
+        <div id="inspectorBody" class="inspector-body">
+          <div id="tab-overview" class="tab-panel active"></div>
+          <div id="tab-critic" class="tab-panel"></div>
+          <div id="tab-compare" class="tab-panel"></div>
+          <div id="tab-hitl" class="tab-panel"></div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Full-Width Reserve Pool Dock (Page Footer Pool) -->
+    <section id="reserveDock" class="reserve-dock" data-mode="default">
+      <div class="dock-header">
+        <div class="dock-title-row">
+          <span class="dock-title">候选方法池 (Reserve Pool)</span>
+          <span id="reserveCapacityBadge" class="pill pill-parked">0 / 5 槽位</span>
+          <div id="reserveTabs" class="seg-group">
+            <button class="seg-btn active" data-pool-tab="parked">当前池中 (<span id="countParked">0</span>)</button>
+            <button class="seg-btn" data-pool-tab="revisiting">已提拔回炉 (<span id="countRevisiting">0</span>)</button>
+            <button class="seg-btn" data-pool-tab="evicted">已淘汰出池 (<span id="countEvicted">0</span>)</button>
+          </div>
+        </div>
+        <div class="dock-controls">
+          <span class="dock-hint">点击「设为探索方向」即可直接拉出候选池并注入下一波探索指令</span>
+          <button id="btnDockToggle" class="btn btn-ghost btn-xs">展开</button>
+          <button id="btnDockCollapse" class="btn btn-ghost btn-xs">折叠</button>
+        </div>
+      </div>
+      <div id="reserveList" class="reserve-list"></div>
+    </section>
+  </div>
+
+  <!-- Modal: Promote Reserve Pool Candidate -->
+  <div id="promoteModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>将候选方法设为探索方向</h3>
+        <button class="btn btn-ghost btn-xs modal-close" data-close="promoteModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="promoteSummary" class="promote-summary"></div>
+        <label class="field-label" for="promoteText">附加探索指导（可选，将作为最高优先级 HITL 指令注入下一波 Strategy &amp; Builder）</label>
+        <textarea id="promoteText" class="textarea" rows="4" placeholder="例如：重点沿该分支的切片优势方向深化，结合当前最优主分支做一次受控消融对比…"></textarea>
+        <div class="field-row">
+          <label class="field-label inline">优先级
+            <select id="promotePriority" class="select-sm">
+              <option value="high" selected>高优（立即触发 Strategy 规划）</option>
+              <option value="normal">普通</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="promoteModal">取消</button>
+        <button id="btnConfirmPromote" class="btn btn-primary">确认设为探索方向</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Global HITL Directive -->
+  <div id="globalHitlModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>新增全局 HITL 科研指导</h3>
+        <button class="btn btn-ghost btn-xs modal-close" data-close="globalHitlModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="globalHitlText">全局探索方向 / 约束建议（将最高优先级注入后续 Wave 的 Critic、Strategy 与 Builder）</label>
+        <textarea id="globalHitlText" class="textarea" rows="5" placeholder="例如：接下来两轮重点排查跨领域损失校准，不再尝试单纯堆叠 MLP 层数；优先关注 worst_domain_bacc 与 ECE 切片…"></textarea>
+        <div class="field-row">
+          <label class="field-label inline">优先级
+            <select id="globalHitlPriority" class="select-sm">
+              <option value="high" selected>高优</option>
+              <option value="normal">普通</option>
+            </select>
+          </label>
+          <label class="toggle-chip">
+            <input id="globalHitlSticky" type="checkbox" />
+            <span>多波常驻（Sticky，持续生效直至手动取消）</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="globalHitlModal">取消</button>
+        <button id="btnConfirmGlobalHitl" class="btn btn-primary">提交全局指令</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Docs Viewer (mission.md / journal.md / daemon.log / literature/) -->
+  <div id="docsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div class="seg-group" id="docsTabs">
+          <button class="seg-btn active" data-doc="mission">任务书 mission.md</button>
+          <button class="seg-btn" data-doc="journal">科研日志 journal.md</button>
+          <button class="seg-btn" data-doc="daemon_log">守护日志 daemon.log</button>
+          <button class="seg-btn" data-doc="literature">文献灵感卡片</button>
+        </div>
+        <button class="btn btn-ghost btn-xs modal-close" data-close="docsModal">✕</button>
+      </div>
+      <div id="docsBody" class="modal-body docs-body">加载中…</div>
+    </div>
+  </div>
+
+  <!-- Modal: Auth Token Prompt -->
+  <div id="tokenModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-narrow">
+      <div class="modal-head">
+        <h3>需要访问口令</h3>
+      </div>
+      <div class="modal-body">
+        <p class="muted">当前服务已启用 <code>--token</code> 鉴权，请输入启动时指定的访问口令：</p>
+        <input id="tokenInput" class="input" type="password" placeholder="输入 CCF-Autoresearch 访问口令" />
+      </div>
+      <div class="modal-foot">
+        <button id="btnSubmitToken" class="btn btn-primary">解锁工作台</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastStack" class="toast-stack"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

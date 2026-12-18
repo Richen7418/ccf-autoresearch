@@ -12,6 +12,7 @@ import posixpath
 import re
 import shlex
 import sys
+import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,10 +28,21 @@ VALID_STAGES = ("A", "B")
 VALID_TIERS = (1, 2, 3)
 VALID_PARK_REASONS = ("slice_highlight", "underpowered_sample", "positive_mean_trend", "other")
 DEFAULT_RESERVE_CAPACITY = 5
+VALID_HITL_ACTIONS = (
+    "guide",
+    "prioritize",
+    "prune",
+    "request_stage_b",
+    "promote_reserve",
+    "resolve_reframe",
+    "clear_block",
+)
 
 MINIMIZE_SLICE_HINTS = (
     "loss",
     "ece",
+    "nll",
+    "brier",
     "err",
     "error",
     "gap",
@@ -43,6 +55,12 @@ MINIMIZE_SLICE_HINTS = (
     "perplexity",
     "bpb",
     "fid",
+    "mae",
+    "mse",
+    "rmse",
+    "fpr",
+    "fnr",
+    "eer",
 )
 
 
@@ -62,7 +80,303 @@ def ar_paths(bridge: NASBridge) -> Dict[str, str]:
         "reviews": posixpath.join(root, "reviews"),
         "runtime": posixpath.join(root, "runtime", "state.json"),
         "mission": posixpath.join(root, "mission.md"),
+        "human_directives": posixpath.join(root, "human_directives.json"),
+        "zh_cache": posixpath.join(root, "zh_cache.json"),
     }
+
+
+def load_human_directives(bridge: NASBridge, paths: Dict[str, str]) -> Dict[str, Any]:
+    """Load NAS-persisted Human-in-the-Loop directives safely."""
+    dpath = paths.get("human_directives") or posixpath.join(paths["root"], "human_directives.json")
+    raw = bridge.read_json(dpath, default={"version": 1, "directives": []})
+    if not isinstance(raw, dict):
+        raw = {"version": 1, "directives": []}
+    items = raw.get("directives")
+    if not isinstance(items, list):
+        items = []
+    return {
+        "version": int(raw.get("version", 1) or 1),
+        "updated_at": str(raw.get("updated_at") or ""),
+        "directives": [d for d in items if isinstance(d, dict)],
+    }
+
+
+def save_human_directives(
+    bridge: NASBridge, paths: Dict[str, str], data: Dict[str, Any]
+) -> None:
+    dpath = paths.get("human_directives") or posixpath.join(paths["root"], "human_directives.json")
+    data["version"] = int(data.get("version", 1) or 1)
+    data["updated_at"] = now_iso()
+    bridge.write_json_atomic(dpath, data)
+
+
+def get_active_human_directives(
+    bridge: NASBridge, paths: Dict[str, str], unconsumed_only: bool = False
+) -> List[Dict[str, Any]]:
+    data = load_human_directives(bridge, paths)
+    out = []  # type: List[Dict[str, Any]]
+    for d in data.get("directives", []):
+        if str(d.get("status") or "active") != "active":
+            continue
+        if unconsumed_only and d.get("consumed_wave") is not None:
+            continue
+        out.append(d)
+    return out
+
+
+def add_human_directive(
+    bridge: NASBridge,
+    paths: Dict[str, str],
+    spec: Dict[str, Any],
+    tree: Dict[str, Any],
+    action: str,
+    text: str,
+    node_id: str = "",
+    priority: str = "high",
+    sticky: bool = False,
+) -> Dict[str, Any]:
+    """Record a Human-in-the-Loop directive on NAS and apply safe deterministic state updates."""
+    act = (action or "guide").strip().lower()
+    if act not in VALID_HITL_ACTIONS:
+        raise ValueError("Invalid HITL action '{}'. Allowed: {}".format(act, VALID_HITL_ACTIONS))
+
+    nid = (node_id or "").strip()
+    nodes = tree.get("nodes", {}) or {}
+    if nid and nid not in nodes:
+        raise ValueError("node_id '{}' not found in tree.json.".format(nid))
+
+    prio = "normal" if str(priority or "").strip().lower() == "normal" else "high"
+    clean_text = (text or "").strip()
+    if act == "guide" and not clean_text:
+        raise ValueError("Directive text is required for action 'guide'.")
+
+    ts = now_iso()
+    tree_changed = False
+
+    if act == "promote_reserve":
+        if not nid:
+            raise ValueError("node_id is required for action 'promote_reserve'.")
+        node = nodes[nid]
+        st = str(node.get("status") or "")
+        if st not in ("parked", "evicted_from_reserve", "revisiting"):
+            raise ValueError(
+                "Node '{}' has status '{}' (only 'parked', 'evicted_from_reserve', or 'revisiting' can be promoted).".format(
+                    nid, st
+                )
+            )
+        rationale = clean_text or "Promoted from Reserve Pool by human via Web UI."
+        if st in ("parked", "evicted_from_reserve"):
+            node["status"] = "revisiting"
+            node["revisit_count"] = int(node.get("revisit_count", 0) or 0) + 1
+            node["critic_verdict"] = "DIAGNOSE"
+        node["human_priority"] = True
+        node["human_override"] = True
+        node["reopen_rationale"] = rationale
+        node["human_note"] = rationale
+        node.setdefault("human_notes", []).append(
+            {"timestamp": ts, "action": act, "priority": prio, "text": rationale}
+        )
+        node["strikes"] = 0
+        node["updated_at"] = ts
+        tree_changed = True
+    elif act == "prioritize":
+        if not nid:
+            raise ValueError("node_id is required for action 'prioritize'.")
+        node = nodes[nid]
+        msg = clean_text or "Prioritized by human via Web UI."
+        if str(node.get("status") or "") in ("parked", "evicted_from_reserve"):
+            node["status"] = "revisiting"
+            node["revisit_count"] = int(node.get("revisit_count", 0) or 0) + 1
+            node["critic_verdict"] = "DIAGNOSE"
+            node["reopen_rationale"] = msg
+        node["human_priority"] = True
+        node["strikes"] = 0
+        node["human_note"] = msg
+        node.setdefault("human_notes", []).append(
+            {"timestamp": ts, "action": act, "priority": prio, "text": msg}
+        )
+        node["updated_at"] = ts
+        tree_changed = True
+    elif act == "prune":
+        if not nid:
+            raise ValueError("node_id is required for action 'prune'.")
+        node = nodes[nid]
+        if node.get("is_baseline"):
+            raise ValueError("Baseline node '{}' cannot be pruned.".format(nid))
+        msg = clean_text or "Pruned by human via Web UI."
+        node["status"] = "pruned"
+        node["critic_verdict"] = "KILL"
+        node["human_priority"] = False
+        node["human_note"] = msg
+        node.setdefault("human_notes", []).append(
+            {"timestamp": ts, "action": act, "priority": prio, "text": msg}
+        )
+        node["updated_at"] = ts
+        tree_changed = True
+    elif act == "request_stage_b":
+        if not nid:
+            raise ValueError("node_id is required for action 'request_stage_b'.")
+        node = nodes[nid]
+        msg = clean_text or "Human requested Stage-B evaluation review (subject to eval locks & Stage-B gate)."
+        node["human_stage_b_requested"] = True
+        node["human_priority"] = True
+        node["human_note"] = msg
+        node.setdefault("human_notes", []).append(
+            {"timestamp": ts, "action": act, "priority": prio, "text": msg}
+        )
+        node["updated_at"] = ts
+        tree_changed = True
+    elif act == "resolve_reframe":
+        rt = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
+        if str(rt.get("phase") or "") != "REFRAME_ALERT":
+            raise ValueError("Runtime phase is '{}' (not REFRAME_ALERT).".format(rt.get("phase")))
+        rt["last_reframe_resolved"] = {
+            "timestamp": ts,
+            "node_id": rt.get("reframe_node_id", ""),
+            "rationale": rt.get("reframe_rationale", ""),
+            "human_note": clean_text or "Resolved by human via Web UI.",
+        }
+        rt["phase"] = "IDLE"
+        rt["reframe_node_id"] = ""
+        rt["reframe_rationale"] = ""
+        rt["updated_at"] = ts
+        bridge.write_json_atomic(paths["runtime"], rt)
+    elif act == "clear_block":
+        rt = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
+        phase = str(rt.get("phase") or "")
+        if not phase.startswith("BLOCKED"):
+            raise ValueError("Runtime phase is '{}' (not BLOCKED_*).".format(phase))
+        if phase == "BLOCKED_EVAL_TAMPER":
+            eval_ok, eval_issues = verify_eval_locks(bridge, spec)
+            if not eval_ok:
+                raise ValueError(
+                    "Cannot clear BLOCKED_EVAL_TAMPER while locked eval checks fail: {}".format(
+                        "; ".join(eval_issues)
+                    )
+                )
+        rt["last_block_resolved"] = {
+            "timestamp": ts,
+            "previous_phase": phase,
+            "block_reason": rt.get("block_reason", ""),
+            "human_note": clean_text or "Cleared by human via Web UI.",
+        }
+        rt["phase"] = "IDLE"
+        rt["block_reason"] = ""
+        rt["updated_at"] = ts
+        bridge.write_json_atomic(paths["runtime"], rt)
+    elif act == "guide":
+        if nid:
+            node = nodes[nid]
+            node["human_note"] = clean_text
+            node.setdefault("human_notes", []).append(
+                {"timestamp": ts, "action": act, "priority": prio, "text": clean_text}
+            )
+            node["updated_at"] = ts
+            tree_changed = True
+
+    if tree_changed:
+        tree["updated_at"] = ts
+        bridge.write_json_atomic(paths["tree"], tree)
+        render_all_docs(bridge, spec, tree)
+
+    directive_id = "hitl-{}-{}".format(ts.replace(":", "").replace("-", ""), uuid.uuid4().hex[:6])
+    record = {
+        "id": directive_id,
+        "created_at": ts,
+        "updated_at": ts,
+        "scope": "node" if nid else "global",
+        "node_id": nid,
+        "action": act,
+        "priority": prio,
+        "sticky": bool(sticky),
+        "text": clean_text or act,
+        "status": "active",
+        "consumed_wave": None,
+        "consumed_at": "",
+    }
+    store = load_human_directives(bridge, paths)
+    store.setdefault("directives", []).append(record)
+    save_human_directives(bridge, paths, store)
+
+    bridge.append_text(
+        paths["journal"],
+        "\n## [HITL] {} ({})\n- Action: `{}` | Target: `{}` | Priority: `{}`\n- Instruction: {}\n".format(
+            ts, directive_id, act, nid or "GLOBAL", prio, record["text"]
+        ),
+    )
+    return record
+
+
+def update_human_directive_status(
+    bridge: NASBridge, paths: Dict[str, str], directive_id: str, new_status: str
+) -> Dict[str, Any]:
+    target_status = (new_status or "").strip().lower()
+    if target_status not in ("active", "cancelled", "consumed"):
+        raise ValueError("Invalid directive status '{}'.".format(new_status))
+    store = load_human_directives(bridge, paths)
+    for d in store.get("directives", []):
+        if d.get("id") == directive_id:
+            d["status"] = target_status
+            if target_status == "active":
+                d["consumed_wave"] = None
+                d["consumed_at"] = ""
+            d["updated_at"] = now_iso()
+            save_human_directives(bridge, paths, store)
+            return d
+    raise ValueError("Directive '{}' not found.".format(directive_id))
+
+
+def mark_human_directives_consumed(
+    bridge: NASBridge,
+    paths: Dict[str, str],
+    wave: int,
+    directive_ids: Optional[List[str]] = None,
+) -> int:
+    store = load_human_directives(bridge, paths)
+    id_set = set(directive_ids) if directive_ids is not None else None
+    changed = 0
+    ts = now_iso()
+    for d in store.get("directives", []):
+        if str(d.get("status") or "active") != "active":
+            continue
+        if id_set is not None and d.get("id") not in id_set:
+            continue
+        if d.get("consumed_wave") is None:
+            d["consumed_wave"] = int(wave)
+            d["consumed_at"] = ts
+            if not d.get("sticky"):
+                d["status"] = "consumed"
+            d["updated_at"] = ts
+            changed += 1
+    if changed:
+        save_human_directives(bridge, paths, store)
+    return changed
+
+
+def format_human_directives_block(bridge: NASBridge, paths: Dict[str, str]) -> str:
+    active = get_active_human_directives(bridge, paths, unconsumed_only=False)
+    if not active:
+        return ""
+    lines = ["## BINDING HUMAN-IN-THE-LOOP (HITL) DIRECTIVES (HIGHEST PRIORITY)"]
+    for d in active:
+        target = d.get("node_id") or "GLOBAL"
+        sticky_tag = " [STICKY]" if d.get("sticky") else ""
+        consumed_tag = (
+            " (injected wave {})".format(d.get("consumed_wave"))
+            if d.get("consumed_wave") is not None
+            else " [PENDING NEXT WAVE]"
+        )
+        lines.append(
+            "- **[{prio} | {act} | target=`{tgt}`{sticky}{cons}]** {txt}".format(
+                prio=str(d.get("priority") or "high").upper(),
+                act=d.get("action") or "guide",
+                tgt=target,
+                sticky=sticky_tag,
+                cons=consumed_tag,
+                txt=str(d.get("text") or "").replace("\n", " "),
+            )
+        )
+    return "\n".join(lines)
 
 
 def metric_delta(value: float, baseline: float, direction: str) -> float:
@@ -1396,11 +1710,18 @@ def format_summary_text(
             runtime.get("active_node_ids", []),
         ),
         "- **Baselines**: Stage-A=`{}` | Stage-B=`{}`".format(base_a, base_b),
+    ]
+
+    hitl_block = format_human_directives_block(bridge, paths)
+    if hitl_block:
+        lines.extend(["", hitl_block])
+
+    lines.extend([
         "",
         "## Solution Tree Nodes",
         "| Node | Parent | Tier | Stage | Status | Metric | Delta | History | Strikes | Grok/Unconv | Serendipity | Verdict | Stage-B OK |",
         "|---|---|---:|---|---|---:|---:|---:|---:|---|---|---|---|",
-    ]
+    ])
 
     for nid, n in tree.get("nodes", {}).items():
         m = n.get("metrics") or {}
@@ -2318,19 +2639,19 @@ def validate_mission_text(
             add_red(
                 pname,
                 "`{}` 不是绝对路径: `{}`。".format(pname, pval),
-                "改为 NAS 绝对路径（例如 `/mnt/nas/projects/...`）。",
+                "改为 NAS 绝对路径（以 `/mnt/nas/...` 等 NAS 挂载路径开头）。",
             )
         elif _is_forbidden_local_path(pval):
             add_red(
                 pname,
                 "`{}` 指向本地 Mac 或临时目录 (`{}`)，违反 100% NAS 持久化红线！".format(pname, pval),
-                "请改为 NAS 路径（例如 `/mnt/nas/projects/...`），切勿落盘在本机。",
+                "请改为 NAS 路径（例如 `/mnt/nas/projects/...`），切勿落盘在 Mac 本机。",
             )
         elif "nas" not in pval.lower():
             add_yellow(
                 pname,
                 "`{}` (`{}`) 路径中未包含 `nas`，请确认其确实位于共享 NAS 挂载点。".format(pname, pval),
-                "请确认该目录在所有 GPU 节点之间共享挂载（如 `/mnt/nas/...`）。",
+                "建议统一将课题存放在共享 NAS 根目录（例如 `/mnt/nas`）下。",
             )
 
     if not dataset_nas_path:
@@ -2357,7 +2678,7 @@ def validate_mission_text(
         add_red(
             "conda_env",
             "缺少远端运行环境 `conda_env`。",
-            "填写 GPU 集群上的 Conda 环境名（如 `base`、`torch2`；无需切换环境可填 `system`）。",
+            "填写集群/控制机上的 Conda 环境名（如 `base`、`torch2`；无需切换环境可填 `system`）。",
         )
     if not run_cmd_template:
         add_red(
@@ -2602,7 +2923,7 @@ def validate_mission_text(
                 add_yellow(
                     "preflight.repo_dir",
                     "NAS 实机预检：代码仓目录 `{}` 尚未存在。".format(repo_dir),
-                    "请先在共享 NAS 上创建或克隆代码仓后再启动正式实验。",
+                    "请先在 NAS 上创建或克隆代码仓后再启动正式实验。",
                 )
             else:
                 for ef in eval_files:
@@ -2652,7 +2973,7 @@ def validate_mission_text(
     ok = (len(red) == 0) and ((not strict) or (len(yellow) == 0))
     status = "FAIL" if not ok else ("PASS_WITH_WARNINGS" if yellow else "PASS")
     parsed_summary = {
-        "control_server": str(meta.get("control_server") or "").strip(),
+        "control_server": str(meta.get("control_server") or os.environ.get("CCF_AR_CONTROL_SERVER") or "").strip(),
         "project_dir": project_dir,
         "repo_dir": repo_dir,
         "dataset_nas_path": dataset_nas_path,
@@ -2847,6 +3168,54 @@ def cmd_validate_mission(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 2
 
 
+def cmd_hitl(args: argparse.Namespace) -> int:
+    bridge = NASBridge(
+        args.project_dir,
+        server=args.server,
+        config_path=args.config,
+        force_local=args.local,
+    )
+    paths = ar_paths(bridge)
+    action = args.action
+    if action == "list":
+        data = load_human_directives(bridge, paths)
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    if action == "cancel":
+        if not args.directive_id:
+            print("ERROR: --directive-id is required for hitl cancel.", file=sys.stderr)
+            return 2
+        try:
+            rec = update_human_directive_status(bridge, paths, args.directive_id, "cancelled")
+        except ValueError as exc:
+            print("ERROR: {}".format(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(rec, indent=2, ensure_ascii=False))
+        return 0
+    if action == "add":
+        spec = bridge.read_json(paths["spec"])
+        tree = bridge.read_json(paths["tree"])
+        try:
+            rec = add_human_directive(
+                bridge=bridge,
+                paths=paths,
+                spec=spec,
+                tree=tree,
+                action=args.directive_action,
+                text=args.text,
+                node_id=args.node_id,
+                priority=args.priority,
+                sticky=bool(args.sticky),
+            )
+        except ValueError as exc:
+            print("ERROR: {}".format(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(rec, indent=2, ensure_ascii=False))
+        return 0
+    print("ERROR: Unknown hitl action '{}'".format(action), file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="NAS-persisted CCF-A autoresearch state machine & anti-false-negative hard gates."
@@ -3006,6 +3375,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp_vm.add_argument("--write-to-nas", action="store_true", help="Atomically write mission.md onto NAS ONLY IF validation passes")
     sp_vm.add_argument("--format", choices=["text", "json"], default="text")
     sp_vm.set_defaults(func=cmd_validate_mission)
+
+    sp_hitl = sub.add_parser("hitl", help="List, add, or cancel Human-in-the-Loop directives on NAS")
+    add_common(sp_hitl)
+    sp_hitl.add_argument("--action", choices=["list", "add", "cancel"], required=True)
+    sp_hitl.add_argument("--directive-action", choices=list(VALID_HITL_ACTIONS), default="guide")
+    sp_hitl.add_argument("--node-id", default="")
+    sp_hitl.add_argument("--text", default="")
+    sp_hitl.add_argument("--priority", choices=["high", "normal"], default="high")
+    sp_hitl.add_argument("--sticky", action="store_true")
+    sp_hitl.add_argument("--directive-id", default="")
+    sp_hitl.set_defaults(func=cmd_hitl)
 
     return p
 

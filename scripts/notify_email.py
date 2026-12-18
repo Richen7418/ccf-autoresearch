@@ -231,13 +231,39 @@ def format_notification(
     return subject, "\n".join(lines) + "\n"
 
 
+def _deliver_once(
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    recipients: List[str],
+    msg: EmailMessage,
+    timeout: int,
+) -> None:
+    """Deliver a single EmailMessage once over SMTP_SSL (465) or STARTTLS (587/other)."""
+    context = ssl.create_default_context()
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=timeout, context=context) as server:
+            server.login(user, password)
+            server.send_message(msg, from_addr=user, to_addrs=recipients)
+    else:
+        with smtplib.SMTP(host, port, timeout=timeout) as server:
+            server.ehlo()
+            server.starttls(context=context)
+            server.ehlo()
+            server.login(user, password)
+            server.send_message(msg, from_addr=user, to_addrs=recipients)
+
+
 def send_smtp_email(
     cfg: Dict[str, Any],
     subject: str,
     body: str,
     timeout: int = 20,
+    retries: int = 3,
+    retry_delays: Tuple[int, ...] = (3, 10),
 ) -> Dict[str, Any]:
-    """Send a single plain-text UTF-8 email over SMTP_SSL (465) or STARTTLS (587)."""
+    """Send a UTF-8 email with automatic retries, backoff, and 465 -> 587 STARTTLS fallback."""
     if not cfg.get("configured"):
         reason = "disabled" if cfg.get("disabled") else "not_configured"
         return {"ok": False, "skipped": reason}
@@ -247,6 +273,7 @@ def send_smtp_email(
     recipients = cfg["recipients"]
     host = cfg["host"]
     port = int(cfg["port"])
+    max_attempts = max(1, int(retries))
 
     msg = EmailMessage()
     # Keep From identical to SMTP auth user (required by QQ Mail SMTP: 501 guard).
@@ -255,22 +282,39 @@ def send_smtp_email(
     msg["Subject"] = subject
     msg.set_content(body, subtype="plain", charset="utf-8")
 
-    try:
-        context = ssl.create_default_context()
-        if port == 465:
-            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=context) as server:
-                server.login(user, password)
-                server.send_message(msg, from_addr=user, to_addrs=recipients)
-        else:
-            with smtplib.SMTP(host, port, timeout=timeout) as server:
-                server.ehlo()
-                server.starttls(context=context)
-                server.ehlo()
-                server.login(user, password)
-                server.send_message(msg, from_addr=user, to_addrs=recipients)
-        return {"ok": True, "host": host, "port": port, "recipient_count": len(recipients)}
-    except Exception as exc:
-        return {"ok": False, "error": sanitize_error(exc, secret=password)}
+    last_err = ""
+    attempts_used = 0
+    for idx in range(max_attempts):
+        attempts_used = idx + 1
+        # On the final attempt, if configured on 465 SSL, automatically fall back to 587 STARTTLS.
+        use_port = 587 if (port == 465 and max_attempts > 1 and idx == max_attempts - 1) else port
+        try:
+            _deliver_once(host, use_port, user, password, recipients, msg, timeout)
+            return {
+                "ok": True,
+                "host": host,
+                "port": use_port,
+                "attempts": attempts_used,
+                "recipient_count": len(recipients),
+            }
+        except smtplib.SMTPAuthenticationError as exc:
+            return {
+                "ok": False,
+                "error": sanitize_error(exc, secret=password),
+                "attempts": attempts_used,
+            }
+        except Exception as exc:
+            last_err = sanitize_error(exc, secret=password)
+            if idx < max_attempts - 1:
+                delay = (
+                    retry_delays[idx]
+                    if idx < len(retry_delays)
+                    else (retry_delays[-1] if retry_delays else 0)
+                )
+                if delay > 0:
+                    time.sleep(delay)
+
+    return {"ok": False, "error": last_err, "attempts": attempts_used}
 
 
 def send_alert(
@@ -290,6 +334,8 @@ def send_alert(
     event_id: Optional[str] = None,
     session_tag: str = "",
     timeout: int = 20,
+    retries: int = 3,
+    retry_delays: Tuple[int, ...] = (3, 10),
 ) -> Dict[str, Any]:
     """Filter by configured event categories, deduplicate by event_id, and send SMTP email."""
     cfg = load_email_config(env_file=env_file, events_override=events_override)
@@ -319,7 +365,14 @@ def send_alert(
         next_step=next_step,
         event_id=eid,
     )
-    res = send_smtp_email(cfg, subject, body, timeout=timeout)
+    res = send_smtp_email(
+        cfg,
+        subject,
+        body,
+        timeout=timeout,
+        retries=retries,
+        retry_delays=retry_delays,
+    )
     res["event_id"] = eid
     res["category"] = category
     if res.get("ok") and dedup_data is not None and dedup_file:

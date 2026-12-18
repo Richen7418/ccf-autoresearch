@@ -1,4 +1,5 @@
 import os
+import smtplib
 import sys
 import tempfile
 import time
@@ -146,6 +147,9 @@ class Guards(unittest.TestCase):
                 with patch(
                     "notify_email.smtplib.SMTP_SSL",
                     side_effect=RuntimeError("auth failed for supersecret16chr"),
+                ), patch(
+                    "notify_email.smtplib.SMTP",
+                    side_effect=RuntimeError("587 failed for supersecret16chr"),
                 ):
                     r_err = ne.send_alert(
                         category="finished",
@@ -153,10 +157,52 @@ class Guards(unittest.TestCase):
                         project_dir="/nas/proj",
                         reason="Done",
                         env_file=env_path,
+                        retry_delays=(0, 0),
                     )
                     self.assertFalse(r_err["ok"])
+                    self.assertEqual(r_err["attempts"], 3)
                     self.assertNotIn("supersecret16chr", r_err["error"])
                     self.assertIn("***", r_err["error"])
+
+    def test_notify_email_retry_and_587_fallback(self):
+        cfg = {
+            "configured": True,
+            "disabled": False,
+            "host": "smtp.qq.com",
+            "port": 465,
+            "user": "123456@qq.com",
+            "password": "secret16password",
+            "recipients": ["123456@qq.com"],
+            "events": ["needs_confirmation"],
+        }
+        fake_smtp_587 = MagicMock()
+        fake_ctx_587 = MagicMock()
+        fake_ctx_587.__enter__.return_value = fake_smtp_587
+        sleeps = []
+        with patch("notify_email.smtplib.SMTP_SSL", side_effect=OSError("465 timeout")) as mock_ssl, patch(
+            "notify_email.smtplib.SMTP", return_value=fake_ctx_587
+        ) as mock_587, patch("notify_email.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            res = ne.send_smtp_email(cfg, "subj", "body")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["port"], 587)
+        self.assertEqual(res["attempts"], 3)
+        self.assertEqual(mock_ssl.call_count, 2)
+        mock_587.assert_called_once_with("smtp.qq.com", 587, timeout=20)
+        fake_smtp_587.starttls.assert_called_once()
+        fake_smtp_587.login.assert_called_once_with("123456@qq.com", "secret16password")
+        self.assertEqual(sleeps, [3, 10])
+
+        # SMTPAuthenticationError must stop on attempt 1 without retry or leaking password
+        with patch(
+            "notify_email.smtplib.SMTP_SSL",
+            side_effect=smtplib.SMTPAuthenticationError(535, b"bad auth secret16password"),
+        ) as mock_auth_ssl, patch("notify_email.time.sleep") as mock_sleep:
+            res_auth = ne.send_smtp_email(cfg, "subj", "body")
+        self.assertFalse(res_auth["ok"])
+        self.assertEqual(res_auth["attempts"], 1)
+        self.assertEqual(mock_auth_ssl.call_count, 1)
+        mock_sleep.assert_not_called()
+        self.assertNotIn("secret16password", res_auth["error"])
 
     def test_email_log_tag_does_not_break_check_attention(self):
         import re
