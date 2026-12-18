@@ -7,6 +7,7 @@ All project state stays 100% on NAS (direct POSIX mount or SSH via cluster.json)
 
 import argparse
 import json
+import math
 import os
 import posixpath
 import re
@@ -23,11 +24,14 @@ if SCRIPT_DIR not in sys.path:
 from nas_bridge import NASBridge  # noqa: E402
 
 
-VALID_VERDICTS = ("DEEPEN", "EXTEND", "DIAGNOSE", "PARK", "PIVOT", "KILL", "REFRAME")
+import research_policy as policy
+import research_planner as planner
+
+VALID_VERDICTS = ("DEEPEN", "EXTEND", "DIAGNOSE", "PARK", "PIVOT", "KILL", "REFRAME") + policy.NEW_VERDICTS
 VALID_STAGES = ("A", "B")
 VALID_TIERS = (1, 2, 3)
 VALID_PARK_REASONS = ("slice_highlight", "underpowered_sample", "positive_mean_trend", "other")
-DEFAULT_RESERVE_CAPACITY = 5
+DEFAULT_RESERVE_CAPACITY = 8
 VALID_HITL_ACTIONS = (
     "guide",
     "prioritize",
@@ -657,7 +661,7 @@ def get_active_frontier_nodes(tree: Dict[str, Any]) -> List[str]:
             if not verdict:
                 active.append(nid)
             # Only LEAF nodes with forward verdicts (no children spawned yet) remain on the active frontier
-            elif verdict in ("DEEPEN", "EXTEND", "DIAGNOSE") and nid not in parents_with_children:
+            elif verdict in ("DEEPEN", "EXTEND", "DIAGNOSE", "EXPLORE", "INCUBATE") and nid not in parents_with_children:
                 active.append(nid)
     return active
 
@@ -678,15 +682,174 @@ def get_reserve_pool_nodes(tree: Dict[str, Any]) -> List[Dict[str, Any]]:
     return parked
 
 
+def _find_baseline_node(
+    tree: Dict[str, Any], stage: str = "A"
+) -> Optional[Dict[str, Any]]:
+    nodes = tree.get("nodes", {}) or {}
+    preferred = ("baseline_stage_a", "baseline") if stage == "A" else ("baseline_stage_b", "baseline")
+    for name in preferred:
+        node = nodes.get(name)
+        if node and (node.get("metrics") or node.get("slice_metrics")):
+            if stage == "A" or node.get("stage") == "B":
+                return node
+    for node in nodes.values():
+        if node.get("is_baseline") and str(node.get("stage") or "A").upper() == stage.upper():
+            return node
+    return None
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def evaluate_pareto_protection(
+    spec: Dict[str, Any], tree: Dict[str, Any], node: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Return whether a candidate qualifies for Pareto protection against premature KILL."""
+    reasons = []  # type: List[str]
+    if not node or node.get("is_baseline"):
+        return {"protected": False, "catastrophic": False, "reasons": []}
+    diag = node.get("diagnostics") or {}
+    stab = diag.get("stability") if isinstance(diag, dict) else {}
+    if str(node.get("status") or "") == "crash" or (isinstance(stab, dict) and stab.get("catastrophic_collapse")):
+        return {"protected": False, "catastrophic": True, "reasons": []}
+
+    stage = str(node.get("stage") or "A").upper()
+    base_node = _find_baseline_node(tree, stage=stage)
+    primary_key = spec.get("primary_metric", "primary_metric")
+    direction = spec.get("direction", "maximize")
+
+    metrics = node.get("metrics") or {}
+    base_metrics = (base_node or {}).get("metrics") or {}
+    val = metrics.get(primary_key, metrics.get("primary_metric"))
+    base_val = base_metrics.get(primary_key, base_metrics.get("primary_metric"))
+    if val is not None and not _is_finite_number(val):
+        return {"protected": False, "catastrophic": True, "reasons": []}
+    collapse_tol = max(0.05, 5.0 * float(spec.get("stage_a_max_primary_drop", 0.005) or 0.005))
+    if _is_finite_number(val) and _is_finite_number(base_val):
+        imp = metric_delta(float(val), float(base_val), direction)
+        if -imp > collapse_tol:
+            return {"protected": False, "catastrophic": True, "reasons": []}
+
+    def _is_clear_gain(cand_v: float, base_v: float, metric_dir: str) -> Optional[float]:
+        imp = metric_delta(cand_v, base_v, metric_dir)
+        if imp <= 0.0:
+            return None
+        abs_b = abs(base_v)
+        if (imp >= 0.002 and (abs_b <= 2.0 or imp / abs_b >= 0.005)) or (abs_b > 1e-9 and imp / abs_b >= 0.01):
+            return imp
+        return None
+
+    slices = node.get("slice_metrics") or {}
+    base_slices = (base_node or {}).get("slice_metrics") or {}
+    for sec in spec.get("secondary_metrics") or []:
+        c_v = metrics.get(sec, slices.get(sec))
+        b_v = base_metrics.get(sec, base_slices.get(sec))
+        if _is_finite_number(c_v) and _is_finite_number(b_v):
+            d = slice_direction(str(sec))
+            imp = _is_clear_gain(float(c_v), float(b_v), d)
+            if imp is not None:
+                reasons.append("secondary {} (+{:.4f})".format(sec, imp))
+
+    if isinstance(slices, dict) and isinstance(base_slices, dict):
+        for sk, c_v in sorted(slices.items()):
+            b_v = base_slices.get(sk)
+            if _is_finite_number(c_v) and _is_finite_number(b_v):
+                d = slice_direction(str(sk))
+                imp = _is_clear_gain(float(c_v), float(b_v), d)
+                if imp is not None:
+                    reasons.append("slice {} (+{:.4f})".format(sk, imp))
+
+    se = node.get("stage_e") or {}
+    if isinstance(se, dict):
+        if se.get("signals"):
+            reasons.append("stage_e signals={}".format(se.get("signals")))
+        gains = se.get("gains") or {}
+        if isinstance(gains, dict):
+            for gk, gv in sorted(gains.items()):
+                if _is_finite_number(gv) and float(gv) >= 0.005:
+                    reasons.append("stage_e {} (+{:.4f})".format(gk, float(gv)))
+
+    if node.get("serendipity_flag"):
+        reasons.append("serendipity_flag")
+
+    # Deduplicate preserving order
+    uniq = []  # type: List[str]
+    for r in reasons:
+        if r not in uniq:
+            uniq.append(r)
+    return {"protected": bool(uniq), "catastrophic": False, "reasons": uniq}
+
+
+def _is_strictly_dominated(
+    cand: Dict[str, Any],
+    peers: List[Dict[str, Any]],
+    spec: Optional[Dict[str, Any]],
+) -> bool:
+    """Return True if another live/parked same-stage peer is strictly better on all comparable objectives."""
+    if not spec:
+        return False
+    primary_key = spec.get("primary_metric", "primary_metric")
+    direction = spec.get("direction", "maximize")
+    sec_keys = list(spec.get("secondary_metrics") or [])
+    axes = [(primary_key, direction)] + [(str(k), slice_direction(str(k))) for k in sec_keys]
+
+    c_metrics = cand.get("metrics") or {}
+    c_slices = cand.get("slice_metrics") or {}
+    cid = cand.get("node_id")
+    c_stage = str(cand.get("stage") or "A").upper()
+
+    for peer in peers:
+        if peer.get("node_id") == cid or peer.get("is_baseline"):
+            continue
+        if str(peer.get("stage") or "A").upper() != c_stage:
+            continue
+        if str(peer.get("status") or "") in ("pruned", "crash", "evicted_from_reserve", "reframe_alert"):
+            continue
+        p_metrics = peer.get("metrics") or {}
+        p_slices = peer.get("slice_metrics") or {}
+
+        comparable = 0
+        strictly_better = 0
+        worse = False
+        for key, ax_dir in axes:
+            cv = c_metrics.get(key, c_slices.get(key))
+            pv = p_metrics.get(key, p_slices.get(key))
+            if not _is_finite_number(cv) or not _is_finite_number(pv):
+                continue
+            comparable += 1
+            diff = metric_delta(float(pv), float(cv), ax_dir)
+            if diff < -1e-6:
+                worse = True
+                break
+            if diff > 1e-4:
+                strictly_better += 1
+        if not worse and comparable > 0 and strictly_better > 0:
+            return True
+    return False
+
+
 def enforce_reserve_capacity(
-    tree: Dict[str, Any], capacity: int = DEFAULT_RESERVE_CAPACITY
+    tree: Dict[str, Any],
+    capacity: int = DEFAULT_RESERVE_CAPACITY,
+    spec: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """Keep at most `capacity` highest-priority parked nodes; evict lowest-priority overflow."""
+    """Keep at most `capacity` highest-priority parked nodes; evict strictly dominated overflow first."""
     parked = get_reserve_pool_nodes(tree)
     evicted = []  # type: List[str]
     if len(parked) <= capacity:
         return evicted
-    for overflow in parked[capacity:]:
+    peers = list((tree.get("nodes") or {}).values())
+    ranked = sorted(
+        parked,
+        key=lambda x: (
+            0 if _is_strictly_dominated(x, peers, spec) else 1,
+            float(x.get("park_priority", 3.0) or 3.0),
+            str(x.get("updated_at") or ""),
+        ),
+        reverse=True,
+    )
+    for overflow in ranked[capacity:]:
         overflow["status"] = "evicted_from_reserve"
         overflow["updated_at"] = now_iso()
         evicted.append(str(overflow.get("node_id")))
@@ -870,6 +1033,12 @@ def cmd_init(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    mission = bridge.read_text(paths["mission"], default="")
+    _, meta, _, errors = parse_mission_frontmatter(mission)
+    errors += policy.mode_issues(meta, daemon_args=args)
+    if errors or not getattr(args, "research_mode", None):
+        print("BLOCKED: confirm a matching research mode before init.", errors, file=sys.stderr)
+        return 2
     repo_dir = (args.repo_dir or bridge.join("repo")).rstrip("/")
 
     for d in (
@@ -899,7 +1068,8 @@ def cmd_init(args: argparse.Namespace) -> int:
             eval_locks[rel] = bridge.sha256_file(full)
 
     spec = {
-        "schema_version": 2,
+        **policy.contract(meta, {}, now_iso(), 0),
+        "schema_version": 3,
         "created_at": now_iso(),
         "title": args.title,
         "venue": args.venue,
@@ -929,6 +1099,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "github_repo": (args.github_repo or "").strip(),
         "github_tracking_branch": args.tracking_branch,
     }
+    spec["scheduling"] = policy.resolve_scheduling_config(spec, meta=meta)
 
     tree = {
         "schema_version": 2,
@@ -1139,6 +1310,58 @@ def cmd_add_node(args: argparse.Namespace) -> int:
         "created_at": now_iso(),
         "updated_at": now_iso(),
     }
+    rt_for_wave = bridge.read_json(paths["runtime"], default={})
+    node["registered_wave"] = int(rt_for_wave.get("wave", 0) or 0) + 1
+    if spec.get("research_mode") == "aggressive" and args.stage == "A":
+        parent = nodes.get(args.parent_id, {})
+        track = args.exploration_track
+        root = parent.get("incubation_root")
+        if parent.get("critic_verdict") == "INCUBATE" or root or track == "incubation":
+            root = root or args.parent_id
+            if not root or nodes.get(root, {}).get("is_baseline"):
+                print("Incubation requires a candidate parent", file=sys.stderr)
+                return 2
+            used = sum(n.get("incubation_root") == root for n in nodes.values())
+            inc_limit = int(policy.resolve_scheduling_config(spec).get("incubation_trials", 3))
+            if used >= inc_limit:
+                print("Incubation budget exhausted for " + root, file=sys.stderr)
+                return 2
+            node["incubation_root"] = root
+            track = "incubation"
+        node.update(research_mode="aggressive", exploration_track=track,
+                    method_family=args.method_family.strip())
+    node["method_family"] = args.method_family.strip()
+    try:
+        cfg = json.loads(args.config_json or "{}")
+        if not isinstance(cfg, dict):
+            raise ValueError("expected an experiment configuration object")
+        if args.plan_id:
+            state = bridge.read_json(paths["root"]+"/planning/state.json",default={})
+            if state.get("contract") != planner.contract_key(spec):
+                raise ValueError("stale plan contract")
+            current = planner.queue_view(state.get("queue",[]),tree,spec,state.get("cap",0))
+            q = next((x for x in current if x["id"]==args.plan_id and x["state"]=="candidate"),None)
+            if (not q or q["stage"]!="A" or node["stage"]!="A"
+                    or (q.get("parent") or "")!=(node["parent_id"] or "")
+                    or q["family"]!=node["method_family"] or (args.config_json and cfg!=q["config"])
+                    or (spec.get("research_mode")=="aggressive" and q["track"]!=node.get("exploration_track"))):
+                raise ValueError("mismatched plan card")
+            if any(x.get("plan_id")==args.plan_id for x in nodes.values()):
+                raise ValueError("plan already registered")
+            node["plan_id"] = args.plan_id
+            cfg=q["config"]
+        node["experiment_config"]=cfg
+        node["fingerprint"]=planner.node_key(node)
+    except (TypeError, ValueError) as exc:
+        print("Invalid plan or config: "+str(exc),file=sys.stderr)
+        return 2
+    same=[k for k,n in nodes.items() if planner.node_key(n)==node["fingerprint"]]
+    if same and not args.repeat_reason.strip():
+        if cfg:
+            print("Duplicate settings for {}. For a replication give --repeat-reason".format(same),file=sys.stderr)
+            return 2
+        print("Possible repeat {}. Compare settings with prior trials.".format(same),file=sys.stderr)
+    node["repeat_reason"]=args.repeat_reason.strip()
     nodes[args.node_id] = node
     tree["updated_at"] = now_iso()
     bridge.write_json_atomic(paths["tree"], tree)
@@ -1417,6 +1640,20 @@ def cmd_record_review(args: argparse.Namespace) -> int:
     nodes = tree.get("nodes", {})
 
     verdict = args.verdict.upper()
+    pivot_scope = verdict if verdict in planner.PIVOTS else ""
+    if pivot_scope:
+        if args.approve_stage_b:
+            print("Pivot cannot approve Stage B",file=sys.stderr)
+            return 2
+        verdict = "PIVOT"
+    if verdict in policy.NEW_VERDICTS:
+        candidate = nodes.get(args.node_id, {})
+        if (spec.get("research_mode") != "aggressive" or args.approve_stage_b
+                or candidate.get("stage") != "A" or candidate.get("is_baseline")
+                or candidate.get("status") not in ("completed","keep","milestone","revisiting")
+                or not (candidate.get("fidelity_verified") or args.fidelity_verified)):
+            print("Blocked exploratory verdict: requires aggressive mode, verified Stage A, no B approval", file=sys.stderr)
+            return 2
     if verdict not in VALID_VERDICTS:
         print(
             "ERROR: Invalid verdict '{}'. Must be one of {}.".format(
@@ -1450,24 +1687,83 @@ def cmd_record_review(args: argparse.Namespace) -> int:
         return 2
 
     scores = json.loads(args.scores_json) if args.scores_json else {}
+    sched_cfg = policy.resolve_scheduling_config(spec)
+    wave_num = int(args.wave)
+    pareto_override_reason = (getattr(args, "pareto_override_reason", "") or "").strip()
 
-    # Anti-loop Reserve Pool guard: a node reopened from the Reserve Pool (revisit_count >= 1)
+    # Pareto Protection Gate: do not KILL a non-collapsed node with clear secondary/slice gains
+    if verdict == "KILL" and sched_cfg.get("pareto_protection", True) and not pareto_override_reason:
+        pp = evaluate_pareto_protection(spec, tree, node)
+        if pp["protected"]:
+            sched_now = policy.analyze_scheduling_state(tree, spec, wave_num, max_gpus=1, sched_cfg=sched_cfg)
+            is_agg = spec.get("research_mode") == "aggressive"
+            if not is_agg:
+                suggested = "DIAGNOSE or PARK (conservative mode)"
+            elif sched_now["focus_full"]:
+                suggested = "PARK (WIP {}/{} full -> queue in Reserve Pool)".format(
+                    sched_now["active_focus_count"], sched_now["max_active_focus"]
+                )
+            else:
+                suggested = "INCUBATE (WIP {}/{} open -> grant exploration chance)".format(
+                    sched_now["active_focus_count"], sched_now["max_active_focus"]
+                )
+            print(
+                "BLOCKED (Pareto Protection Gate): Node '{}' shows clear gains ({}) without catastrophic collapse. "
+                "Do NOT permanently KILL it; prefer {} or DIAGNOSE, OR pass --pareto-override-reason if decisive "
+                "refutation proves the gains are spurious/leaked.".format(
+                    args.node_id, ", ".join(pp["reasons"][:4]), suggested
+                ),
+                file=sys.stderr,
+            )
+            return 2
+
+    # Active Focus WIP Cap (M) Guard: bound concurrent INCUBATE / DEEPEN lineages
+    if verdict in ("INCUBATE", "DEEPEN") and not getattr(args, "allow_wip_overflow", False):
+        sched_now = policy.analyze_scheduling_state(tree, spec, wave_num, max_gpus=1, sched_cfg=sched_cfg)
+        lineage_root = (node.get("incubation_root") or args.node_id) if verdict == "INCUBATE" else args.node_id
+        existing_roots = {x["root"] for x in sched_now["active_focus_lineages"]}
+        if lineage_root not in existing_roots and sched_now["focus_full"]:
+            active_desc = ", ".join(
+                "{}({} wait={}w)".format(x["root"], x["verdict"], x["wait_waves"])
+                for x in sched_now["active_focus_lineages"]
+            )
+            print(
+                "BLOCKED (Active Focus WIP Cap M={}): Already running {}/{} active focus lineages [{}]. "
+                "Finish/close/PARK a weaker lineage first, OR PARK '{}' in the Reserve Pool to wait for an open slot "
+                "(pass --allow-wip-overflow ONLY for explicit human override).".format(
+                    sched_now["max_active_focus"],
+                    sched_now["active_focus_count"],
+                    sched_now["max_active_focus"],
+                    active_desc,
+                    args.node_id,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+
+    # Anti-loop Reserve Pool guard: a node reopened from the Reserve Pool (revisit_count >= max_auto_revisits)
     # MUST receive a terminal/forward verdict (DEEPEN/KILL/etc.), NEVER re-parked infinitely!
-    if verdict == "PARK" and int(node.get("revisit_count", 0)) >= 1:
+    max_revisits = int(sched_cfg.get("max_auto_revisits", 1) or 1)
+    if verdict == "PARK" and int(node.get("revisit_count", 0)) >= max_revisits:
         print(
             "BLOCKED (Reserve Pool Anti-Loop): Node '{}' was already revisited from the Reserve Pool "
-            "(revisit_count={}). Issue a decisive verdict (DEEPEN or KILL) instead of re-parking!".format(
-                args.node_id, node.get("revisit_count", 0)
+            "(revisit_count={}/{}). Issue a decisive verdict (DEEPEN or KILL) instead of re-parking!".format(
+                args.node_id, node.get("revisit_count", 0), max_revisits
             ),
             file=sys.stderr,
         )
         return 2
 
     node["critic_verdict"] = verdict
+    node["pivot_scope"] = pivot_scope
     node["critic_scores"] = scores
     node["critic_rationale"] = args.rationale
     node["critic_directive"] = args.directive
     node["approve_stage_b"] = bool(args.approve_stage_b and verdict == "DEEPEN")
+    if verdict in ("INCUBATE", "DEEPEN"):
+        node["approved_wave"] = wave_num
+    if pareto_override_reason:
+        node["pareto_override_reason"] = pareto_override_reason
     if fidelity_ok:
         node["fidelity_verified"] = True
     if getattr(args, "slice_evidence", ""):
@@ -1506,20 +1802,30 @@ def cmd_record_review(args: argparse.Namespace) -> int:
     node["updated_at"] = now_iso()
 
     if verdict == "PARK":
-        evicted_from_pool = enforce_reserve_capacity(
-            tree, capacity=int(args.reserve_capacity or DEFAULT_RESERVE_CAPACITY)
+        cap = (
+            int(args.reserve_capacity)
+            if getattr(args, "reserve_capacity", None) is not None
+            else int(sched_cfg.get("reserve_capacity", DEFAULT_RESERVE_CAPACITY))
         )
-
-    wave_num = int(args.wave)
+        evicted_from_pool = enforce_reserve_capacity(tree, capacity=cap, spec=spec)
     review_rel = "wave-{:03d}-{}-critic.md".format(wave_num, args.node_id)
     review_path = posixpath.join(paths["reviews"], review_rel)
+    if bridge.isfile(review_path):
+        review_rel = review_rel[:-3]+"-"+uuid.uuid4().hex[:12]+".md"
+        review_path = posixpath.join(paths["reviews"], review_rel)
+    override_line = (
+        "- **Pareto Override Reason**: {}\n".format(pareto_override_reason)
+        if pareto_override_reason
+        else ""
+    )
     review_md = (
         "# Wave {:03d} Independent Critic Review: `{}`\n\n"
         "- **Timestamp**: {}\n"
         "- **Node**: `{}` ({}, Tier-{}, Stage-{})\n"
         "- **Verdict**: **{}**\n"
         "- **Approve Stage-B**: `{}` | **Fidelity Verified**: `{}`\n"
-        "- **Scores**: `{}`\n\n"
+        "- **Scores**: `{}`\n"
+        "{}\n"
         "## Rationale\n\n{}\n\n"
         "## Mandatory Directive for Next Wave\n\n{}\n"
     ).format(
@@ -1530,29 +1836,33 @@ def cmd_record_review(args: argparse.Namespace) -> int:
         node.get("title", ""),
         node.get("tier", 1),
         node.get("stage", "A"),
-        verdict,
+        pivot_scope or verdict,
         node["approve_stage_b"],
         node.get("fidelity_verified", False),
         json.dumps(scores, ensure_ascii=False),
+        override_line,
         args.rationale,
         args.directive,
     )
     bridge.write_text_atomic(review_path, review_md)
 
-    tree.setdefault("reviews", []).append(
-        {
-            "timestamp": now_iso(),
-            "wave": wave_num,
-            "node_id": args.node_id,
-            "verdict": verdict,
-            "approve_stage_b": node["approve_stage_b"],
-            "fidelity_verified": node.get("fidelity_verified", False),
-            "scores": scores,
-            "rationale": args.rationale,
-            "directive": args.directive,
-            "file": review_rel,
-        }
-    )
+    review_entry = {
+        "timestamp": now_iso(),
+        "wave": wave_num,
+        "research_mode": spec.get("research_mode", "conservative"),
+        "node_id": args.node_id,
+        "verdict": verdict,
+        "pivot_scope": pivot_scope,
+        "approve_stage_b": node["approve_stage_b"],
+        "fidelity_verified": node.get("fidelity_verified", False),
+        "scores": scores,
+        "rationale": args.rationale,
+        "directive": args.directive,
+        "file": review_rel,
+    }
+    if pareto_override_reason:
+        review_entry["pareto_override_reason"] = pareto_override_reason
+    tree.setdefault("reviews", []).append(review_entry)
     tree["updated_at"] = now_iso()
     bridge.write_json_atomic(paths["tree"], tree)
 
@@ -1608,10 +1918,11 @@ def cmd_reopen_node(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    if int(node.get("revisit_count", 0)) >= 1:
+    max_revisits = int(policy.resolve_scheduling_config(spec).get("max_auto_revisits", 1) or 1)
+    if int(node.get("revisit_count", 0)) >= max_revisits:
         print(
-            "BLOCKED: node '{}' already reached max revisit_count (1).".format(
-                args.node_id
+            "BLOCKED: node '{}' already reached max revisit_count ({}).".format(
+                args.node_id, max_revisits
             ),
             file=sys.stderr,
         )
@@ -1652,6 +1963,81 @@ def cmd_reopen_node(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_switch_mode(args):
+    """Only the charter and spec change. Keep an immutable recovery copy of both."""
+    br = NASBridge(args.project_dir, server=args.server, config_path=args.config, force_local=args.local)
+    paths = ar_paths(br)
+    rt = br.read_json(paths["runtime"])
+    spec = br.read_json(paths["spec"])
+    if (rt.get("wave") != args.after_wave or rt.get("phase") not in ("WAITING", "IDLE", "INIT", "READY", "FINISHED")
+            or rt.get("active_run_ids") or rt.get("active_run_id")):
+        print("Pause at a completed wave boundary without live runs before switching", file=sys.stderr)
+        return 2
+    old = br.read_text(paths["mission"])
+    with open(args.mission_file, encoding="utf-8") as f:
+        charter = f.read()
+    _, meta, _, errors = parse_mission_frontmatter(charter)
+    if errors or meta.get("research_mode") != args.research_mode or policy.mode_issues(meta):
+        print("Confirm the selected mode and validate the new charter", file=sys.stderr)
+        return 2
+    updated = dict(spec, **policy.contract(meta, spec, now_iso(), args.after_wave))
+    result = validate_mission_text(charter, bridge=br, spec=updated, strict=True)
+    if (not result["ok"] or not verify_eval_locks(br, spec)[0] or
+            meta.get("project_dir") != spec["project_dir"] or meta.get("repo_dir") != spec["repo_dir"]):
+        print(format_mission_report(result), file=sys.stderr)
+        return 2
+    print(json.dumps(updated["mode_history"][-1], ensure_ascii=False))
+    if args.dry_run:
+        return 0
+    if br.read_json(paths["runtime"]) != rt or br.read_json(paths["spec"]) != spec or br.read_text(paths["mission"]) != old:
+        print("Concurrent update, aborting switch", file=sys.stderr)
+        return 2
+    folder = posixpath.join(paths["root"], "mode_history", uuid.uuid4().hex)
+    br.mkdir_p(folder)
+    br.write_text_atomic(posixpath.join(folder, "mission.md"), old)
+    br.write_json_atomic(posixpath.join(folder, "spec.json"), spec)
+    updated["mode_history"][-1]["backup"] = folder
+    br.write_text_atomic(paths["mission"], charter)
+    try:
+        br.write_json_atomic(paths["spec"], updated)
+    except Exception:
+        br.write_text_atomic(paths["mission"], old)
+        raise
+    br.append_text(paths["journal"], "\n## [{}] Research mode {} after Wave {}. Prior contract {}\n".format(
+        now_iso(), args.research_mode, args.after_wave, folder))
+    return 0
+
+
+def cmd_check_scope(args):
+    br = NASBridge(args.project_dir, server=args.server, config_path=args.config, force_local=args.local)
+    paths = ar_paths(br)
+    spec, tree = (br.read_json(paths[k]) for k in ("spec", "tree"))
+    node = tree["nodes"].get(args.node_id, {})
+    domains = [v.strip() for v in args.domains.split(",") if v.strip()]
+    ok, problems = verify_eval_locks(br, spec)
+    issues = [] if ok else list(problems) or ["Evaluation locks failed"]
+    _, meta, _, errors = parse_mission_frontmatter(br.read_text(paths["mission"]))
+    issues += errors + policy.mode_issues(meta, spec)
+    if args.command == "check-stage-e":
+        issues += policy.screening_issues(spec, node, domains)
+    else:
+        if not domains or not set(domains).issubset(spec.get("confirmation_domains", [])):
+            issues.append("No distinct user-authorized confirmation panel")
+        if node.get("stage") != "B" or node.get("status") not in ("completed","keep","milestone") or not node.get("metrics"):
+            issues.append("Require a completed Stage B candidate")
+        elif not check_stage_b_gate(br, spec, tree, args.node_id)[0]:
+            issues.append("Independent Stage B gate did not pass")
+        approval = br.read_json(posixpath.join(paths["root"], "confirmation.json"), default={})
+        if (approval.get("node_id") != args.node_id or approval.get("domains") != domains
+                or approval.get("independent_approval") is not True or approval.get("selection_closed") is not True
+                or approval.get("authorized_by_user") is not True or approval.get("status") != "frozen"
+                or not approval.get("plan_sha256") or not br.isfile(posixpath.join(paths["root"], "confirmation_plan.json"))
+                or br.sha256_file(posixpath.join(paths["root"], "confirmation_plan.json")) != approval["plan_sha256"]):
+            issues.append("Missing unused, frozen, independently reviewed confirmation plan")
+    print(json.dumps(dict(passed=not issues, node_id=args.node_id, domains=domains, reasons=issues), ensure_ascii=False))
+    return 2 if issues else 0
+
+
 def cmd_check_stage_b(args: argparse.Namespace) -> int:
     bridge = NASBridge(
         args.project_dir,
@@ -1669,6 +2055,26 @@ def cmd_check_stage_b(args: argparse.Namespace) -> int:
     return 0 if passed else 2
 
 
+def focus_for_wave(tree, runtime, focus_ids):
+    """Limit historical rows only. Baselines, live evidence and guards stay visible."""
+    nodes = tree.get("nodes", {})
+    reviews = tree.get("reviews", [])
+    wave = int(runtime.get("wave", 0))
+    keep = set(focus_ids) | set(runtime.get("active_node_ids") or [])
+    keep.update(r.get("node_id") for r in reviews[-6:])
+    keep.update(r.get("node_id") for r in reviews if int(r.get("wave") or 0) >= wave)
+    keep.update(list(nodes)[-5:])
+    for nid, n in nodes.items():
+        panel = n.get("stage_e") or {}
+        if (n.get("is_baseline") or n.get("approve_stage_b") or n.get("human_override")
+                or n.get("serendipity_flag") or n.get("status") in ("pending", "revisiting")
+                or (not n.get("critic_verdict") and n.get("status") in ("completed","keep","crash","discard","milestone"))
+                or (panel and int(panel.get("wave") or 0) >= wave - 1)):
+            keep.add(nid)
+    keep.update(nodes[k].get("parent_id") for k in list(keep) if k in nodes)
+    return keep.intersection(nodes)
+
+
 def format_summary_text(
     bridge: NASBridge,
     spec: Dict[str, Any],
@@ -1676,6 +2082,8 @@ def format_summary_text(
     runtime: Optional[Dict[str, Any]] = None,
     show_reserve: bool = False,
     journal_tail_lines: int = 40,
+    focus_ids=None,
+    max_gpus: Optional[int] = None,
 ) -> str:
     """Render compact NAS state summary in Python (0 LLM tokens; reusable by CLI and daemon prompts)."""
     paths = ar_paths(bridge)
@@ -1691,6 +2099,7 @@ def format_summary_text(
 
     lines = [
         "# CCF-A Autoresearch Compact State Summary",
+        "- Research mode: " + str(spec.get("research_mode", "legacy conservative")),
         "- **Title**: {} | **Venue**: {} | **Domain**: {}".format(
             spec.get("title"), spec.get("venue"), spec.get("domain")
         ),
@@ -1712,8 +2121,17 @@ def format_summary_text(
         "- **Baselines**: Stage-A=`{}` | Stage-B=`{}`".format(base_a, base_b),
     ]
 
+    focused = focus_ids is not None
+    keep = focus_for_wave(tree, runtime, focus_ids) if focused else None
+    if focused:
+        lines.append("Focused history {}/{} nodes. Active IDs, slice winners and reserve computed on full tree. "
+                     "Check omitted evidence in .autoresearch/tree.json before deciding or repeating work.".format(
+                         len(keep), len(tree.get("nodes", {}))))
+        if journal_lines and len("\n".join(journal_lines)) > 2400:
+            journal_lines = ["[Earlier text omitted, see journal.md]", "\n".join(journal_lines)[-2400:]]
+    # Daemon injects the active directives separately.
     hitl_block = format_human_directives_block(bridge, paths)
-    if hitl_block:
+    if hitl_block and not focused:
         lines.extend(["", hitl_block])
 
     lines.extend([
@@ -1724,6 +2142,8 @@ def format_summary_text(
     ])
 
     for nid, n in tree.get("nodes", {}).items():
+        if focused and nid not in keep:
+            continue
         m = n.get("metrics") or {}
         val = m.get(primary_key, m.get("primary_metric"))
         ref_base = base_a if n.get("stage") == "A" else base_b
@@ -1757,6 +2177,12 @@ def format_summary_text(
             )
         )
 
+    if focused:
+        for nid in sorted(keep):
+            panel = tree["nodes"][nid].get("stage_e") or {}
+            if panel:
+                lines.append("Stage E development only {} wave={} signals={} gains={}".format(
+                    nid, panel.get("wave"), panel.get("signals"), panel.get("gains")))
     champs = compute_slice_champions(tree)
     if champs:
         lines.append("")
@@ -1778,14 +2204,85 @@ def format_summary_text(
     # Lazy Reserve Pool rendering: hidden while active frontier still has live work!
     active_frontier = get_active_frontier_nodes(tree)
     parked_nodes = get_reserve_pool_nodes(tree)
+    sched_cfg = policy.resolve_scheduling_config(spec)
+    eff_gpus = int(max_gpus) if max_gpus is not None else int(spec.get("max_gpus") or 1)
+    sched_state = policy.analyze_scheduling_state(
+        tree,
+        spec,
+        int(runtime.get("wave", 0) or 0) + 1,
+        max_gpus=eff_gpus,
+        sched_cfg=sched_cfg,
+    )
+    lines.append("")
+    lines.append("## Scheduling & Governance Status")
+    focus_items = [
+        "{}({} wait={}w{})".format(
+            x["root"], x["verdict"], x["wait_waves"], " P0-STARVED" if x["starved_p0"] else ""
+        )
+        for x in sched_state["active_focus_lineages"]
+    ]
+    lines.append(
+        "- **Active Focus WIP**: `{}/{}` | Lineages: {}".format(
+            sched_state["active_focus_count"],
+            sched_state["max_active_focus"],
+            ", ".join(focus_items) if focus_items else "(none)",
+        )
+    )
+    if sched_state.get("wip_overflow_transition"):
+        lines.append(
+            "- **[WIP 过渡期 / WIP_TRANSITION]**: 当前已有 `{}/{}` 条历史在研谱系（超额 `{}` 条）。"
+            "过渡期内冻结新增焦点谱系（新候选请 `PARK` 入池），不强拆已有历史谱系；请优先推进/收尾或将最弱 `{}` 条改判 `PARK` 降至 <= `{}` 后自动退出过渡期。".format(
+                sched_state["active_focus_count"],
+                sched_state["max_active_focus"],
+                sched_state["wip_excess"],
+                sched_state["wip_excess"],
+                sched_state["max_active_focus"],
+            )
+        )
+    if sched_state["starved_p0"]:
+        lines.append(
+            "- **P0 STARVED (MUST DISPATCH NEXT)**: `{}` (waited >= {} waves)".format(
+                ", ".join(sched_state["starved_p0"]), sched_state["max_wait_waves"]
+            )
+        )
+    lines.append(
+        "- **Exploration Cadence**: `{}/{}` waves since fresh family{} | **Reserve**: `{}/{}` (max auto-revisits={})".format(
+            sched_state["waves_since_new_family"],
+            sched_state["new_family_cadence"],
+            " (**NEW FAMILY DUE!**)" if sched_state["new_family_due"] else "",
+            len(parked_nodes),
+            sched_cfg["reserve_capacity"],
+            sched_cfg["max_auto_revisits"],
+        )
+    )
+    if sched_cfg.get("pareto_protection", True):
+        pareto_notes = []  # type: List[str]
+        for nid, n in (tree.get("nodes") or {}).items():
+            if (
+                not n.get("is_baseline")
+                and str(n.get("status") or "") in ("completed", "keep", "milestone")
+                and not n.get("critic_verdict")
+            ):
+                pp = evaluate_pareto_protection(spec, tree, n)
+                if pp["protected"]:
+                    pareto_notes.append("{} [{}]".format(nid, ", ".join(pp["reasons"][:3])))
+        if pareto_notes:
+            lines.append(
+                "- **Pareto 保护提示（未评审候选）**: {} *(提示：请结合样本量与方差判断，避免小切片随机噪声占满 `M`；若确认系噪声/无效增益，可附 `--pareto-override-reason` 覆盖)*".format(
+                    "; ".join(pareto_notes)
+                )
+            )
+
     lines.append("")
     if not parked_nodes:
-        lines.append("- **Active Frontier**: `{}` | **Reserve Pool**: `0` parked.".format(active_frontier or "EXHAUSTED"))
+        lines.append("- **Active Frontier**: `{}` | **Reserve Pool**: `0/{}` parked.".format(
+            active_frontier or "EXHAUSTED", sched_cfg["reserve_capacity"]
+        ))
     elif active_frontier and not show_reserve:
         lines.append(
-            "- **Active Frontier**: `{}` | **Reserve Pool**: `{}` parked candidate(s) "
-            "*(deferred/hidden while active frontier has work; auto-expands when frontier is exhausted, or pass `--show-reserve`)*.".format(
-                active_frontier, len(parked_nodes)
+            "- **Active Frontier**: `{}` | **Reserve Pool**: `{}/{}` parked candidate(s) "
+            "*(deferred/hidden while active frontier has work; auto-expands when frontier is exhausted or focus slot opens, or pass `--show-reserve`)*.".format(
+                active_frontier, len(parked_nodes), sched_cfg["reserve_capacity"]
             )
         )
     else:
@@ -1799,7 +2296,7 @@ def format_summary_text(
             pval_s = "-" if pval is None else "{:.5f}".format(float(pval))
             ev_s = (pn.get("slice_evidence") or pn.get("scaling_evidence") or "-").replace("|", "/")
             lines.append(
-                "| `{}` | {:.2f} | `{}` | {} | {} | {} | {}/1 |".format(
+                "| `{}` | {:.2f} | `{}` | {} | {} | {} | {}/{} |".format(
                     pn.get("node_id"),
                     float(pn.get("park_priority", 3.0) or 3.0),
                     pn.get("park_reason") or "-",
@@ -1807,10 +2304,15 @@ def format_summary_text(
                     pval_s,
                     ev_s,
                     int(pn.get("revisit_count", 0)),
+                    sched_cfg["max_auto_revisits"],
                 )
             )
 
-    reviews = tree.get("reviews", [])[-5:]
+    history = tree.get("reviews", [])
+    reviews = history[-5:]
+    if focused:
+        reviews = [r for i,r in enumerate(history) if i >= len(history)-5
+                   or int(r.get("wave") or 0) >= int(runtime.get("wave",0))]
     if reviews:
         lines.append("")
         lines.append("## Recent Critic Directives")
@@ -2363,7 +2865,7 @@ def cmd_sync_github(args: argparse.Namespace) -> int:
     return 0
 
 
-VALID_PROFILES = ("economy", "balanced", "research-max")
+VALID_PROFILES = ("economy", "balanced", "research-max", "research-ultra")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "ultra", "max")
 SYNTHETIC_DATA_MARKERS = ("none", "synthetic", "builtin", "in-memory", "procedural")
 FORBIDDEN_LOCAL_PATH_PREFIXES = (
@@ -2475,6 +2977,8 @@ def parse_mission_frontmatter(text: str) -> Tuple[bool, Dict[str, Any], str, Lis
         if not key:
             errors.append("Line {}: empty key.".format(lineno))
             continue
+        if key in meta and key in ("research_mode","mode_confirmed_by_user","development_domains","confirmation_domains"):
+            errors.append("Duplicate policy field: " + key)
         val_stripped = _strip_yaml_comment(val_part).strip()
         if val_stripped == "":
             meta[key] = []
@@ -2587,6 +3091,8 @@ def validate_mission_text(
         yellow.append({"field": field, "message": message, "suggestion": suggestion})
 
     has_fm, meta, body, parse_errs = parse_mission_frontmatter(text)
+    for issue in policy.mode_issues(meta, spec, daemon_args):
+        add_red("research_mode", issue, "请用户明确选择保守或激进模式，禁止推断或默认。")
     for pe in parse_errs:
         add_red("frontmatter", pe, "检查顶部 `---` YAML 块的缩进和冒号格式（参考 references/mission-template.md）。")
 
@@ -2639,7 +3145,7 @@ def validate_mission_text(
             add_red(
                 pname,
                 "`{}` 不是绝对路径: `{}`。".format(pname, pval),
-                "改为 NAS 绝对路径（以 `/mnt/nas/...` 等 NAS 挂载路径开头）。",
+                "改为 NAS 绝对路径（以 `/mnt/nas/...` 开头）。",
             )
         elif _is_forbidden_local_path(pval):
             add_red(
@@ -2651,7 +3157,7 @@ def validate_mission_text(
             add_yellow(
                 pname,
                 "`{}` (`{}`) 路径中未包含 `nas`，请确认其确实位于共享 NAS 挂载点。".format(pname, pval),
-                "建议统一将课题存放在共享 NAS 根目录（例如 `/mnt/nas`）下。",
+                "默认控制节点 `gpu-controller` 的 NAS 根目录为 `/mnt/nas`。",
             )
 
     if not dataset_nas_path:
@@ -2678,7 +3184,7 @@ def validate_mission_text(
         add_red(
             "conda_env",
             "缺少远端运行环境 `conda_env`。",
-            "填写集群/控制机上的 Conda 环境名（如 `base`、`torch2`；无需切换环境可填 `system`）。",
+            "填写 `gpu-controller`/集群上的 Conda 环境名（如 `base`、`torch2`；无需切换环境可填 `system`）。",
         )
     if not run_cmd_template:
         add_red(
@@ -2757,19 +3263,19 @@ def validate_mission_text(
         add_red(
             "profile / reasoning_effort",
             "`profile` (`{}`) 与 `reasoning_effort` (`{}`) 互斥，不能同时设置。".format(profile, reasoning_effort),
-            "推荐使用 3 档动态推理（保留 `profile` 并置空 `reasoning_effort: \"\"`）；若需固定单档则置空 `profile: \"\"`。",
+            "推荐使用 4 档动态推理（保留 `profile` 并置空 `reasoning_effort: \"\"`）；若需固定单档则置空 `profile: \"\"`。",
         )
     elif not profile and not reasoning_effort:
         add_red(
             "profile",
             "未指定推理算力档位（`profile` 与 `reasoning_effort` 均为空）。",
-            "请从三档中显式指定一项：`economy`（省钱档）、`balanced`（均衡档）或 `research-max`（科研旗舰档）。",
+            "请从四档中显式指定一项：`economy`（省钱档）、`balanced`（均衡档）、`research-max`（Max）或 `research-ultra`（Ultra）。",
         )
     elif profile and profile not in VALID_PROFILES:
         add_red(
             "profile",
             "`profile` 取值非法 (`{}`)。".format(profile),
-            "合法取值为 `economy`、`balanced` 或 `research-max`。",
+            "合法取值为 `economy`、`balanced`、`research-max` 或 `research-ultra`。",
         )
     elif reasoning_effort and reasoning_effort not in VALID_EFFORTS:
         add_red(
@@ -2777,6 +3283,9 @@ def validate_mission_text(
             "`reasoning_effort` 取值非法 (`{}`)。".format(reasoning_effort),
             "合法取值为 `low`、`medium`、`high`、`xhigh`、`ultra` 或 `max`。",
         )
+
+    for sf, smsg, ssug in policy.validate_scheduling_meta(meta, max_gpus=max_gpus):
+        add_red(sf, smsg, ssug)
 
     # 5. Body semantic checks (Scientific problem, Stage-A/B, Yellow CCF-A quality checks)
     sections = _extract_markdown_sections(body)
@@ -2923,7 +3432,7 @@ def validate_mission_text(
                 add_yellow(
                     "preflight.repo_dir",
                     "NAS 实机预检：代码仓目录 `{}` 尚未存在。".format(repo_dir),
-                    "请先在 NAS 上创建或克隆代码仓后再启动正式实验。",
+                    "请先在 NAS (`gpu-controller`) 上创建或克隆代码仓后再启动正式实验。",
                 )
             else:
                 for ef in eval_files:
@@ -2967,13 +3476,17 @@ def validate_mission_text(
                 add_yellow(
                     "preflight.conda_env",
                     "实机预检：在当前控制节点未检测到名为 `{}` 的 Conda 环境。".format(conda_env),
-                    "请确认环境名拼写，或在执行机上提前建好该环境（可用 `conda env list` 核对）。",
+                    "请确认环境名拼写，或在执行机上提前建好该环境（也可在 `gpu-controller` 用 `conda env list` 核对）。",
                 )
 
+    sched_cfg = policy.resolve_scheduling_config(spec=spec, daemon_args=daemon_args, meta=meta)
+    launch_config_table = policy.format_launch_config_table(
+        spec=spec, sched_cfg=sched_cfg, daemon_args=daemon_args, meta=meta
+    )
     ok = (len(red) == 0) and ((not strict) or (len(yellow) == 0))
     status = "FAIL" if not ok else ("PASS_WITH_WARNINGS" if yellow else "PASS")
     parsed_summary = {
-        "control_server": str(meta.get("control_server") or os.environ.get("CCF_AR_CONTROL_SERVER") or "").strip(),
+        "control_server": str(meta.get("control_server") or "gpu-controller").strip(),
         "project_dir": project_dir,
         "repo_dir": repo_dir,
         "dataset_nas_path": dataset_nas_path,
@@ -2987,10 +3500,12 @@ def validate_mission_text(
         "max_hours": max_hours,
         "max_waves": max_waves,
         "github_repo": github_repo,
+        "research_mode": meta.get("research_mode"),
         "profile": profile,
         "reasoning_effort": reasoning_effort,
         "model": str(meta.get("model") if "model" in meta else "gpt-6.3-astra").strip(),
         "service_tier": str(meta.get("service_tier") if "service_tier" in meta else "priority").strip(),
+        "scheduling": sched_cfg,
     }
     return {
         "ok": ok,
@@ -3003,6 +3518,7 @@ def validate_mission_text(
         "yellow": yellow,
         "preflight": preflight,
         "parsed": parsed_summary,
+        "launch_config_table": launch_config_table,
     }
 
 
@@ -3063,6 +3579,9 @@ def format_mission_report(result: Dict[str, Any]) -> str:
                 p["max_gpus"], " ".join(budget_parts), tier_flag, gh_flag
             )
         )
+    if result.get("launch_config_table"):
+        lines.append("")
+        lines.append(result["launch_config_table"])
     return "\n".join(lines)
 
 
@@ -3142,6 +3661,9 @@ def cmd_validate_mission(args: argparse.Namespace) -> int:
     )
 
     if args.write_to_nas:
+        if args.offline or getattr(args,"research_mode", None) not in policy.MODES or args.research_mode != preview_meta.get("research_mode"):
+            print("Live validation and matching user-confirmed --research-mode required for writes", file=sys.stderr)
+            return 2
         if not result["ok"]:
             result["written_to_nas"] = False
             if args.format == "json":
@@ -3234,6 +3756,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_init = sub.add_parser("init", help="Initialize NAS .autoresearch contract & tree")
     add_common(sp_init)
+    sp_init.add_argument("--research-mode", choices=policy.MODES, required=True)
+    switch = sub.add_parser("switch-mode", help="Apply an explicitly approved charter at a paused wave boundary")
+    add_common(switch)
+    switch.add_argument("--research-mode", choices=policy.MODES, required=True)
+    switch.add_argument("--mission-file", required=True)
+    switch.add_argument("--after-wave", type=int, required=True)
+    switch.add_argument("--dry-run",action="store_true")
+    switch.set_defaults(func=cmd_switch_mode)
+    for stage in ("e","c"):
+        gate = sub.add_parser("check-stage-"+stage)
+        add_common(gate)
+        gate.add_argument("--node-id", required=True)
+        gate.add_argument("--domains", required=True, help="comma-separated approved domains")
+        gate.set_defaults(func=cmd_check_scope)
     sp_init.add_argument("--repo-dir", help="NAS git repo path (default: <project-dir>/repo)")
     sp_init.add_argument("--title", required=True)
     sp_init.add_argument("--venue", default="CVPR/NeurIPS/ICLR")
@@ -3261,6 +3797,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_add = sub.add_parser("add-node", help="Pre-register a hypothesis node (enforces Stage-B gate & Tier-3 quota)")
     add_common(sp_add)
     sp_add.add_argument("--node-id", required=True)
+    sp_add.add_argument("--plan-id", default="", help="ID from the active advisory queue")
+    sp_add.add_argument("--config-json",default="",help="Canonical experiment settings including seeds")
+    sp_add.add_argument("--repeat-reason",default="",help="Reason for a declared replication")
+    sp_add.add_argument("--method-family", default="")
+    sp_add.add_argument("--exploration-track", choices=["new_mechanism","incubation","cross_branch","high_risk","refutation"], default="new_mechanism")
     sp_add.add_argument("--parent-id", default="baseline_stage_a")
     sp_add.add_argument("--title", required=True)
     sp_add.add_argument("--tier", type=int, choices=[1, 2, 3], required=True)
@@ -3301,7 +3842,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp_rev)
     sp_rev.add_argument("--wave", type=int, required=True)
     sp_rev.add_argument("--node-id", required=True)
-    sp_rev.add_argument("--verdict", choices=list(VALID_VERDICTS), required=True)
+    sp_rev.add_argument("--verdict", choices=list(VALID_VERDICTS + planner.PIVOTS), required=True)
     sp_rev.add_argument("--approve-stage-b", action="store_true")
     sp_rev.add_argument("--mark-milestone", action="store_true")
     sp_rev.add_argument("--fidelity-verified", action="store_true", help="Required before KILL on a Tier-1 node")
@@ -3310,8 +3851,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev.add_argument("--serendipity-note", default="", help="Record serendipity discovery note directly during Critic review")
     sp_rev.add_argument("--park-reason", default="", help="Reason when verdict=PARK (slice_highlight|underpowered_sample|positive_mean_trend)")
     sp_rev.add_argument("--reopen-trigger", default="", help="Condition to revisit parked node later")
-    sp_rev.add_argument("--park-priority", type=float, default=None, help="Priority score (1-5) for Top-5 Reserve Pool ranking")
-    sp_rev.add_argument("--reserve-capacity", type=int, default=DEFAULT_RESERVE_CAPACITY)
+    sp_rev.add_argument("--park-priority", type=float, default=None, help="Priority score (1-5) for Reserve Pool ranking")
+    sp_rev.add_argument("--reserve-capacity", type=int, default=None, help="Override Reserve Pool capacity (default from policy/spec: 8)")
+    sp_rev.add_argument("--pareto-override-reason", default="", help="Required to override Pareto Protection Gate on KILL")
+    sp_rev.add_argument("--allow-wip-overflow", action="store_true", help="Explicitly override Active Focus WIP cap (M)")
     sp_rev.add_argument("--scores-json", default="{}")
     sp_rev.add_argument("--rationale", required=True)
     sp_rev.add_argument("--directive", required=True)
@@ -3387,6 +3930,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hitl.add_argument("--directive-id", default="")
     sp_hitl.set_defaults(func=cmd_hitl)
 
+    sub.choices["validate-mission"].add_argument("--research-mode", choices=policy.MODES,
+        help="Attest explicit user choice. Required with --write-to-nas.")
     return p
 
 

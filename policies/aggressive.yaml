@@ -1,0 +1,20 @@
+{
+  "mode": "aggressive",
+  "role": "Find falsifiable opportunities first. Require mechanism evidence before scaling and independent confirmation before publication.",
+  "exploration_budget": {"new_mechanism": 40, "incubation": 25, "cross_branch": 15, "high_risk": 10, "refutation": 10},
+  "incubation_trials": 3,
+  "diversity_window": 5,
+  "min_families": 2,
+  "stagnant_waves": 3,
+  "scheduling": {
+    "max_active_focus": 3,
+    "max_wait_waves": 2,
+    "incubation_trials": 3,
+    "reserve_capacity": 8,
+    "max_auto_revisits": 1,
+    "explore_gpu_reserve": "auto",
+    "new_family_cadence": 4,
+    "pareto_protection": true,
+    "batch_fill_gpus": true
+  }
+}

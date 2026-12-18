@@ -1,0 +1,15 @@
+{
+  "mode": "conservative",
+  "role": "Use the original Stage A to B evidence gate, independent critic and seven verdicts. Follow the project's existing development protocol.",
+  "scheduling": {
+    "max_active_focus": 3,
+    "max_wait_waves": 2,
+    "incubation_trials": 3,
+    "reserve_capacity": 8,
+    "max_auto_revisits": 1,
+    "explore_gpu_reserve": "auto",
+    "new_family_cadence": 4,
+    "pareto_protection": true,
+    "batch_fill_gpus": true
+  }
+}

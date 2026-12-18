@@ -1,4 +1,4 @@
-# ccf-autoresearch (`v1.1.0`)
+# ccf-autoresearch (`v1.1.1`)
 
 **CCF-A 顶会级自主科研迭代 Skill（CV / Multimodal / ML Algorithms）**  
 *An event-driven, zero-token-wait autonomous research & HITL workbench skill for Codex CLI targeting CCF-A venues (CVPR, ICCV, ECCV, NeurIPS, ICML, ICLR, AAAI, TPAMI, ACM MM).*
@@ -17,10 +17,17 @@
   - 只有通过小规模验证（主指标提升、目标错误切片显著改善，或验证过的多尺度 Scaling-Slope 证据）+ 独立 Critic 批准 + 评测文件 SHA256 防作弊校验后，才允许自动发起大规模 / 多 Seed 的 Stage-B 实验。
   - **不人为截断 Epoch**：通过缩小问题宽度做 Stage-A，并监测常规延迟提升与静默预顿悟（Silent Pre-Grokking）信号，优先 `EXTEND` 而非误杀。
   - **Tier-1 原生超参校准 vs. 禁止无原则堆 Trick**，支持协同机制对 `(A+B)`、Pre-Kill Fidelity 保真门禁、Per-Slice Champions 跨分支综合、Serendipity 意外发现保护（`REFRAME`）。
-- **懒加载潜力方法保留池（Lazy Reserve Pool）**：局部切片亮眼、样本/Seed 不足或均值正向的非主线方向以 `PARK` 入池（Top-5 上限）；当前沿仍有任务时自动隐藏防分心，前沿耗尽或命中 `reopen_trigger` 时自动展开单次复审（`reopen-node`，最多回炉 1 次）。
+- **双研究模式与预算治理（`conservative` / `aggressive` + `policies/`）**：每次启动新项目显式确认**保守模式**（经典 7 路裁决 + 严格逐级晋升）或**激进模式**（增设 Stage-E 低成本冻结快筛、`EXPLORE`/`INCUBATE` 与一次性 Stage-C 独立确认域）；配套 L0/L1/L2 分级规划器（`scripts/research_planner.py`）与同角色有界会话复用（`--role-context`，`scripts/role_context.py`）。
+- **Pareto 保护、防饿死调度与多卡同波批量填槽（`v1.1.1` 新增）**：
+  - **在研谱系上限（`M=3`）+ 老项目 WIP 过渡期**：限制并发 `INCUBATE`/`DEEPEN` 谱系数防“同时挖多坑烂尾”，超额老项目平滑过渡（只出不进）；
+  - **老化 P0 抢占（`W_max=2`）**：获批方向连续等待 `>= 2` 波自动升格为 `starved_p0` 强制抢占，绝不因排队或耗时不匹配被饿死；
+  - **Pareto 反早杀门禁**：主指标未崩且任一次指标/切片明确变好时阻止永久 `KILL`（带 `NaN/±Inf/bool` 安全校验与小切片噪声提示），优先进 `INCUBATE` 或候选池；
+  - **有界候选方法池（Top-8 + Pareto 优先淘汰）**：保留池容量升至 `8`，溢出时优先淘汰被前沿严格支配的旧方案；每节点最多自动复审 `1` 次，前沿耗尽或命中 `reopen_trigger` 自动展开；
+  - **新方向探索保底 + 多卡 `jobs.json` 并发打包**：4 卡以上自动保留 `2` 张探索专卡（2–3 卡留 `1` 张、单卡 `0` 张）且连续 `4` 波无新机制家族强制插入；同波多卡优先打包进同一 `jobs.json`（跨协议拆多 `run_id`）并按相近耗时配对（P0 除外）；
+  - **启动前强制「启动参数确认表」**：`validate-mission` 与守护进程启动日志自动展示完整科研模式、算力预算、调度防饿死参数、看门狗与自提醒设定。
 - **双通道跨领域文献与 GitHub 挖掘（`lit_search.py`）**：免费接入 arXiv / Semantic Scholar（429 自动降级 OpenAlex）/ OpenReview（支持审稿意见）/ GitHub（`gh` + 纯标准库 REST API 兜底），与 Codex 原生检索互补。
-- **三档 0-Token 预打包 + 动态推理路由（`--profile`）**：
-  - 🟢 `economy`（省钱档） / 🔵 `balanced`（均衡档） / 🟣 `research-max`（科研旗舰档）；
+- **四档 0-Token 预打包 + 动态推理路由（`--profile`）**：
+  - 🟢 `economy`（省钱档） / 🔵 `balanced`（均衡档） / 🟣 `research-max` / 🚀 `research-ultra`（科研旗舰档）；
   - 全档位已消除冗余 `analysis` 与独立 `design` 回合，合并 `explore + idea` 为单一 `strategy` 回合，引入 **0-Token Python 自动录入证据包 + 纯 Baseline 0-Token 快通 + 分级 `critic_light`**，单波冷启动次数压缩至 2–3 次（节省 50%–75% Token），且通宵无人值守默认标准 `service_tier`（省去 33%–50% 加速溢价），含会话级缓存的 `ultra -> max -> xhigh -> high -> medium -> low` 自动降级阶梯。
 - **零 Token 自治看门狗与分级故障守卫**：双信号卡死检测（日志静默 + GPU 利用率 ≤ 2% 连续确认）、Silent NaN/Inf 熔断、排队自动续排退避、Codex 超时自动重试、评测文件 SHA256 与 GPU 配额事后硬熔断；自动修复严格限定于已验证的 Stage-A 普通工程故障（跨替换 `run_id` 仍按节点计次，默认上限 2 次），OOM、评测/数据泄漏风险、Stage-B 故障、数值发散与卡死均先做只读诊断并暂停等人审批。
 - **零 Token 邮件自提醒 + 可选 Mac 桌面提醒**：控制节点内置纯标准库 SMTP 自提醒（`scripts/notify_email.py`，支持 QQ 邮箱 SSL 465 自动重试 3 次与 587 STARTTLS 回退），合盖休眠或外出时也能手机秒收需人工确认、异常中断、到达预算与正常收工汇总邮件；可选叠加 macOS 本地桌面弹窗守护（`scripts/attention_mac.py`）。
@@ -34,19 +41,28 @@
 
 ```text
 ccf-autoresearch/
-├── SKILL.md                          # Skill 入口路由与 9 条硬不变量
+├── SKILL.md                          # Skill 入口路由、启动参数确认门禁与硬不变量
+├── policies/
+│   ├── aggressive.yaml               # 激进模式预算与调度治理默认配置
+│   └── conservative.yaml             # 保守模式与调度治理默认配置
 ├── references/
-│   ├── mission-template.md           # 结构化任务书模板（YAML Frontmatter + 中文分段）
+│   ├── mission-template.md           # 结构化任务书模板（含调度参数默认值）
+│   ├── aggressive.md                 # 激进模式（Stage-E / INCUBATE / Stage-C）协议
+│   ├── planning.md                   # L0/L1/L2 分级规划、反饿死与批打包规范
 │   ├── attention.md                  # 零 Token 邮件自提醒与可选 Mac 桌面提醒规范
 │   ├── exploration-ccfa.md           # 探索分层、协同机制对、缩放漏斗与保留池规范
 │   ├── literature-crossdomain.md     # 跨领域类比检索、问题导向查新与灵感卡片规范
 │   ├── analysis-cv-ml.md             # CV/多模态/ML 诊断切片、预顿悟与意外发现契约
-│   └── gatekeeper-critic.md          # 独立 Area Chair 审稿人与 7 路裁决协议
+│   └── gatekeeper-critic.md          # 独立 Area Chair 审稿人与 7/9 路裁决协议
 ├── scripts/
 │   ├── nas_bridge.py                 # 零依赖 NAS 直挂 / SSH 透明读写桥
-│   ├── research_state.py             # 状态机、任务书校验、HITL 指令、硬门禁与 GitHub 策展渲染
-│   ├── research_daemon.py            # 事件驱动 0-Token 守护进程、派发前恢复、看门狗与邮件钩子
-│   ├── reasoning_profiles.py         # 三档动态推理路由预设（省 Token 优化版 + HITL 触发）
+│   ├── research_policy.py            # 研究模式契约、调度治理分析器与启动参数确认表
+│   ├── research_planner.py           # L0/L1/L2 分级规划器、防饿死路由与批卡片生成
+│   ├── research_state.py             # 状态机、任务书校验、Pareto/WIP 门禁与 HITL 指令
+│   ├── research_daemon.py            # 事件驱动 0-Token 守护进程、派发前恢复与看门狗
+│   ├── reasoning_profiles.py         # 四档动态推理路由预设（省 Token 优化版 + HITL 触发）
+│   ├── role_context.py               # Strategy/Builder 同角色有界会话复用与用量采集
+│   ├── usage_report.py               # 逐波逐角色 Token 用量统计工具
 │   ├── lit_search.py                 # arXiv / S2 / OpenAlex / OpenReview / GitHub 检索工具
 │   ├── web_ui.py                     # 零依赖探索树可视化与 HITL Web 工作台后端
 │   ├── translate_zh.py               # `low` 档低成本批量中文翻译 + SHA256 旁路缓存
@@ -60,8 +76,12 @@ ccf-autoresearch/
 │   └── app.js                        # 交互式 SVG 方案树、切片对比、HITL 控制与中/原切换
 ├── tests/
 │   ├── test_decision_guards.py       # 故障守卫、邮件重试脱敏去重与提醒兼容性单测
+│   ├── test_modes.py                 # 保守/激进模式边界、Stage-E/C 与孵化上限单测
+│   ├── test_planning.py              # L0/L1/L2 规划路由、队列指纹与会话复用单测
 │   ├── test_precision_repair.py      # 凸优化残差精修守卫单测
 │   ├── test_predispatch.py           # 派发前无提交回执与同波恢复单测
+│   ├── test_role_context.py          # 四档推理路由、焦点摘要与同角色上下文轮换单测
+│   ├── test_scheduling_governance.py # WIP 上限/过渡期、P0 老化、Pareto 保护与确认表单测
 │   └── test_web_ui_hitl.py           # Web UI 鉴权、HITL 闭环与批量翻译缓存单测
 └── examples/
     └── cluster.example.json          # GPU 集群与 NAS 配置示例（无隐私信息）
@@ -189,22 +209,33 @@ python3 ~/.codex/skills/ccf-autoresearch/scripts/web_ui.py --projects-root /mnt/
 
 ---
 
-## 三档动态推理算力路由（省 Token 优化版） / Reasoning Compute Tiers
+## 四档动态推理算力路由（省 Token 优化版） / Reasoning Compute Tiers
 
-| 研究阶段 | 🟢 `economy` 省钱档 | 🔵 `balanced` 均衡档 | 🟣 `research-max` 科研旗舰档 |
-|---|---|---|---|
-| 战略探索 + 跨领域文献 + 核心 Idea + 理论推导 (`strategy`，单回合合并) | Medium | XHigh | **Ultra** |
-| 关键科学裁决 Critic (`critic`：Stage-B 晋级 / `KILL` / `PIVOT` / `REFRAME`) | High | XHigh | **Max** |
-| 轻量复核 Critic (`critic_light`：未收敛续跑 / 全崩溃 / 基线兜底) | Medium | High | High |
-| 核心算法实现 & 实验设计 (`core`，合并无额外 design 回合) | Medium | High | High |
-| 常规代码编写 / 续跑 / 配置 Wiring (`routine`) | Low | Medium | Medium |
-| 首次工程 Debug / OOM / NaN 初修 (`debug`) | Low | Medium | Medium |
-| 最终模拟多审稿人评审 (`final`，仅 `--final-review-only`) | High | XHigh | **Ultra** |
-| GPU 监控、指标聚合、证据打包、`verify-eval`、纯 Baseline 首跑快通 | **0 Token** | **0 Token** | **0 Token** |
+| 研究阶段 | 🟢 `economy` 省钱档 | 🔵 `balanced` 均衡档 | 🟣 `research-max` | 🚀 `research-ultra` |
+|---|---|---|---|---|
+| 战略探索 + 跨领域文献 + 核心 Idea + 理论推导 (`strategy`，单回合合并) | Medium | XHigh | **Max** | **Ultra** |
+| 关键科学裁决 Critic (`critic`：Stage-B 晋级 / `KILL` / `PIVOT` / `REFRAME`) | High | XHigh | **Max** | **Ultra** |
+| 轻量复核 Critic (`critic_light`：未收敛续跑 / 全崩溃 / 基线兜底) | Medium | High | High | **Max** |
+| 核心算法实现 & 实验设计 (`core`，合并无额外 design 回合) | Medium | High | High | **Max** |
+| 常规代码编写 / 续跑 / 配置 Wiring (`routine`) | Low | Medium | Medium | High |
+| 首次工程 Debug / OOM / NaN 初修 (`debug`) | Low | Medium | Medium | High |
+| 最终模拟多审稿人评审 (`final`，仅 `--final-review-only`) | High | XHigh | **Max** | **Ultra** |
+| GPU 监控、指标聚合、证据打包、`verify-eval`、纯 Baseline 首跑快通 | **0 Token** | **0 Token** | **0 Token** | **0 Token** |
 
 ---
 
 ## 更新日志 / Changelog
+
+### `v1.1.1`
+- **双研究模式与分级规划治理（`policies/`, `scripts/research_policy.py`, `scripts/research_planner.py`, `scripts/role_context.py`, `scripts/usage_report.py`）**：
+  - 正式支持 `conservative`（保守逐级晋升）与 `aggressive`（含 `Stage-E` 低成本开发域快筛、`EXPLORE`/`INCUBATE` 与一次性 `Stage-C` 独立确认域）；新增 L0/L1/L2 分级规划路由、`--role-context` 同角色有界会话复用与 `usage_report.py` 用量统计，推理档位扩展为 `economy / balanced / research-max / research-ultra`。
+- **防饿死调度、WIP 上限与 Pareto 反早杀门禁**：
+  - 新增在研攻坚谱系上限（`max_active_focus=3`）+ 老项目超额平滑 **WIP 过渡期**（只出不进不强拆）、获批节点等待老化 P0 抢占（`max_wait_waves=2`）；
+  - 新增 `record-review` **Pareto 保护门禁**（主指标未崩且任一次指标/切片明确改善时拦截永久 `KILL`，带 `NaN/±Inf/bool` 数值校验与小切片方差/噪声覆盖提示 `--pareto-override-reason`）；
+  - 候选方法池容量由 `5` 升至 `8`，溢出时优先淘汰严格被前沿支配的节点；
+  - 多卡默认保留探索专卡（`explore_gpu_reserve=auto`，4+ 卡留 2 卡、2–3 卡留 1 卡）+ `new_family_cadence=4` 波保底，支持同波 `jobs.json` 原子批量填槽（P0 绝不因耗时不匹配延后）。
+- **强制启动参数确认表（`SKILL.md`, `validate-mission`, `research_daemon.py`）**：
+  - 任务书校验与守护进程启动日志均自动输出完整「启动参数确认表」（科研模式、数据域边界、算力预算、调度参数、看门狗与自提醒），并新增 `tests/test_{modes,planning,role_context,scheduling_governance}.py` 回归套件。
 
 ### `v1.1.0`
 - **交互式方案树与 HITL 闭环科研工作台（`scripts/web_ui.py`, `ui/`）**：

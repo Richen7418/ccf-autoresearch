@@ -42,21 +42,23 @@ Act as a demanding, visionary **CCF-A Area Chair (CVPR / ICCV / NeurIPS / ICML /
      - A high-ceiling Tier-1 idea trails slightly at tiny Stage-A scale -> run a **2-point Scaling-Slope Probe** (`10% -> 25%` data or `tiny -> small` backbone) to test for scale inversion;
      - An unexpected `serendipity_flag` appeared and needs causal confirmation.
 
-4. **`PARK`** — *Defer to the Lazy Reserve Pool without stealing active-frontier compute.*
-   - Use when: A method shows clear secondary/conditional potential—specifically:
+4. **`PARK`** — *Defer to the Bounded Reserve Pool (cap `8`, Pareto-aware eviction) without stealing active-frontier compute.*
+   - Use when: A method shows clear secondary/conditional potential—or active focus WIP (`M = 3`) is temporarily full (`INCUBATE`/`DEEPEN` overflow)—specifically:
      - `slice_highlight`: strong gain on a critical local slice (tail/small/OOD/calibration) while primary metric is not yet leading;
      - `underpowered_sample`: sample size or seed count is too small (high variance) to judge fairly yet;
-     - `positive_mean_trend`: consistent positive mean gain / strong efficiency, but a higher-ceiling active branch deserves immediate GPUs first.
+     - `positive_mean_trend`: consistent positive mean gain / strong efficiency, or focus WIP cap `M` is full while another strong branch finishes.
    - **Mandatory metadata**: Pass `--park-reason <slice_highlight|underpowered_sample|positive_mean_trend>` and `--reopen-trigger "<concrete condition>"` (plus optional `--park-priority 1..5`).
-   - **Active-Frontier-First Rule**: While other active frontier branches still have live work, parked nodes stay hidden in `summary` so focus never fragments. When the active frontier is exhausted (or new evidence matches a `reopen_trigger`), `summary` auto-expands the Reserve Pool for a **single decisive revisit** (`reopen-node`, `revisit_count <= 1`).
-   - **Anti-Loop Hard Lock**: A node that has ALREADY been reopened from the Reserve Pool (`revisit_count >= 1`) CANNOT be `PARK`ed again—must receive a decisive verdict (`DEEPEN` or `KILL`). Pool keeps Top-5 highest-priority candidates.
+   - **Active-Frontier-First & WIP Slot Opening**: While active focus/frontier branches fill available capacity, parked nodes defer unless new evidence matches a `reopen_trigger` or a focus slot opens. When the active frontier is exhausted, `summary` auto-expands the Reserve Pool for a **single decisive revisit** (`reopen-node`, `revisit_count <= 1`).
+   - **Anti-Loop Hard Lock**: A node that has ALREADY been reopened from the Reserve Pool (`revisit_count >= 1`) CANNOT be `PARK`ed again—must receive a decisive verdict (`DEEPEN` or `KILL`). Pool keeps Top-`8` candidates and evicts strictly dominated items first.
 
-5. **`PIVOT`** — *Freeze current local path and jump via Cross-Branch Synthesis, Reserve Pool (if frontier exhausted), or cross-domain mining.*
+5. **`PIVOT`** (record [local, branch or global scope](planning.md)) — *Freeze current local path and jump via Cross-Branch Synthesis, Reserve Pool (if frontier exhausted), or cross-domain mining.*
    - Use when: Branch has plateaued (`Strike >= 2` *after* convergence, calibration, and fidelity are verified).
    - **Mandatory Pre-Pivot Check**: Inspect **Per-Slice Champions** first—if two branches excel on complementary slices, prefer a Cross-Branch Synthesis (`A x B`) before opening a brand-new root! If the active frontier is now exhausted, check the auto-expanded **Reserve Pool** alongside cross-domain literature mining (`references/literature-crossdomain.md`).
 
 6. **`KILL`** — *Prune this branch cleanly and free compute.*
-   - **MANDATORY PRE-KILL FIDELITY GATE**: For any `Tier-1` node, you MUST verify `--fidelity-verified` (confirmed bug-free gradients/loss scale, full convergence checked, and native hyperparam scale not starved) BEFORE issuing `KILL`! If fidelity has not been checked yet, issue **`DIAGNOSE`** first instead of `KILL`.
+   - **MANDATORY PRE-KILL FIDELITY & PARETO PROTECTION GATES**:
+     - For any `Tier-1` node, you MUST verify `--fidelity-verified` before issuing `KILL` (otherwise issue `DIAGNOSE` first).
+     - **Pareto Protection Gate**: If the candidate has not suffered catastrophic collapse AND improves any `secondary_metrics` / diagnostic slice (or Stage-E signal), permanent `KILL` is **programmatically blocked** unless `--pareto-override-reason` explains decisive refutation/leakage or verified small-slice random noise. Prefer `INCUBATE` (or `DIAGNOSE` in `conservative` mode) if active focus `< M=3`, or `PARK` if focus WIP is full (or during `wip_overflow_transition`).
    - Effect: Mark node `pruned` in `tree.json`, record reusable negative-result post-mortem in `DECISIONS.md`.
 
 7. **`REFRAME`** — *Discovery Alert! Pause autonomous loop and notify the human researcher.*

@@ -51,6 +51,8 @@ try:
 except ImportError:
     notify_email = None  # type: ignore
 
+from role_context import RoleContexts, record_usage
+import research_planner as planner
 from reasoning_profiles import (  # noqa: E402
     PROFILES,
     advisory_prompt,
@@ -66,6 +68,7 @@ from nas_bridge import (  # noqa: E402
     load_cluster_config,
     resolve_rgo_script,
 )
+import research_policy as policy
 from research_state import (  # noqa: E402
     apply_result_to_tree,
     ar_paths,
@@ -80,6 +83,7 @@ from research_state import (  # noqa: E402
     get_reserve_pool_nodes,
     mark_human_directives_consumed,
     normalize_runtime,
+    parse_mission_frontmatter,
     render_all_docs,
     validate_mission_text,
     verify_eval_locks,
@@ -91,12 +95,12 @@ DEFAULT_REASONING = "high"
 # Standard service tier by default for overnight unattended runs (saves 33%-50% vs `priority` markup;
 # pass `--service-tier priority` explicitly only when interactive fast speed is needed).
 DEFAULT_TIER = ""
-DEFAULT_CONTROL_SERVER = os.environ.get("CCF_AR_CONTROL_SERVER", "").strip() or None
+DEFAULT_CONTROL_SERVER = "gpu-controller"
 EFFORT_CEILING_CACHE = {}  # type: Dict[Tuple[str, str], str]
 
 
 def resolve_codex_bin() -> str:
-    """Locate `codex` binary even in non-interactive shells (e.g. ~/.local/bin/codex)."""
+    """Locate `codex` binary even in non-interactive shells on gpu-controller (~/.local/bin/codex)."""
     found = shutil.which("codex")
     if found:
         return found
@@ -118,7 +122,7 @@ def is_current_host(server_cfg: Dict[str, Any]) -> bool:
     ssh_host = str(server_cfg.get("ssh_host") or "").lower()
     if host and (host == name or host == ssh_host):
         return True
-    # Match common lab suffix conventions (e.g. hostname 'node-01' vs server name 'gpu-01')
+    # Match common naming like hostname `host-01` vs server name `gpu-controller`
     if "-" in name and host.endswith("-" + name.split("-")[-1]):
         return True
     return False
@@ -212,7 +216,7 @@ def prepare_runtime_paths(
     """Resolve script/reference paths and CLI flags valid inside the target Codex runtime."""
     if args.codex_mode == "remote":
         # Mirror tiny skill (~60 KB) onto NAS; prefer the remote host's own remote_gpu.py if installed
-        # so server-specific optimizations (e.g. local bypass / admission locks) are preserved!
+        # so server-specific optimizations (e.g. gpu-controller local bypass / admission locks) are preserved!
         nas_skill_dir = posixpath.join(paths["root"], "skill_runtime")
         nas_rgo_dir = posixpath.join(paths["root"], "rgo_runtime")
         remote_rgo_path = posixpath.join(nas_rgo_dir, "remote_gpu.py")
@@ -292,8 +296,13 @@ def invoke_codex_turn(
     dry_run: bool = False,
     timeout: int = 1800,
     max_retries: int = 1,
+    context=None,
+    context_prefix="",
 ) -> Tuple[int, str, str]:
-    """Invoke a single fresh-context Codex turn with automatic timeout capture, effort fallback ladder & bounded retry."""
+    """A role lease is available only on the controller that created it."""
+    if codex_mode == "remote":
+        prompt = context_prefix + prompt
+
     max_attempts = max(1, 1 + int(max_retries))
     attempt = 0
     effort_steps = 0
@@ -349,7 +358,23 @@ def invoke_codex_turn(
                 )
                 if os.path.isdir(repo_dir):
                     cmd.extend(["-C", repo_dir])
-                cmd.append(prompt)
+                lease = None
+                sid = None
+                if context and not dry_run:
+                    pool, role, wave, contract = context
+                    lease = pool.start(role, wave, repo_dir, model, cur_effort, context_prefix, contract)
+                    sid = lease[0]
+                if sid:
+                    cmd.extend(["resume", sid])
+                    request = ("Continue only this role. The current wave replaces all earlier actions, approvals, "
+                               "plans, tool outputs and resource snapshots. Never replay an old command or dispatch. "
+                               "Check live project state and gates. Background unchanged.\n" + prompt)
+                else:
+                    request = context_prefix + prompt
+                if lease:
+                    log_line("Context role={} wave={} {} turn={} prompt_chars={} prefix_chars={}".format(
+                        role, wave, "resume" if sid else "fresh", lease[1], len(request), len(context_prefix)))
+                cmd.append(request)
 
                 if dry_run:
                     log_line("[DRY-RUN] would invoke local codex exec ({} chars prompt)".format(len(prompt)))
@@ -358,6 +383,8 @@ def invoke_codex_turn(
                 last_rc, last_out, last_err = res.returncode, res.stdout, res.stderr
 
             if last_rc == 0:
+                if codex_mode != "remote" and lease:
+                    pool.save(role, wave, lease, last_err or "")
                 return last_rc, last_out, last_err
 
             # Auto-fallback along ladder WITHOUT consuming timeout/crash retry budget.
@@ -634,6 +661,9 @@ def build_critic_prompt(
     evidence_packet: str = "",
     critic_stage: str = "critic",
     human_directives_block: str = "",
+    max_gpus: int = 1,
+    sched_cfg: Optional[Dict[str, Any]] = None,
+    research_mode: str = "conservative",
 ) -> str:
     run_ids = [r.get("run_id", "") for r in completed_runs if r.get("run_id")]
     inlined_evidence = evidence_packet or "(no new runs; review unreviewed nodes in tree)"
@@ -643,11 +673,39 @@ def build_critic_prompt(
         if critic_stage == "critic_light"
         else ""
     )
+    sc = sched_cfg or policy.DEFAULT_SCHEDULING
+    wip_cap = int(sc.get("max_active_focus", 3))
+    res_cap = int(sc.get("reserve_capacity", 8))
+    max_rev = int(sc.get("max_auto_revisits", 1))
+    pareto_on = bool(sc.get("pareto_protection", True))
+    batch_rule = (
+        "   - **Multi-GPU Batch Approval (`max_gpus={}`)**: When multiple independent queued/historical candidates or ablations are ready, review and approve a batch in this SAME Critic turn so Builder can pack idle GPUs in parallel (do NOT drip-feed 1 candidate per wave).\n".format(max_gpus)
+        if int(max_gpus or 1) >= 2 and bool(sc.get("batch_fill_gpus", True))
+        else ""
+    )
+    if pareto_on and research_mode == "aggressive":
+        pareto_rule = (
+            "   - **Pareto Protection & WIP Cap (`M={}`)**: Any non-collapsed candidate with a clear gain on a secondary metric or diagnostic slice MUST NOT be permanently `KILL`ed (unless `--pareto-override-reason` proves leakage/spuriousness). Grant it `INCUBATE` if active focus lineages < `M={}`, OR `PARK` it into the Reserve Pool (capacity `{}`, max {} auto revisit) if focus slots are full. (Small-slice noise check: inspect sample size/variance; if gains are noisy/spurious, attach `--pareto-override-reason` instead of letting noise occupy `M`.) If `wip_overflow_transition=true`, freeze new focus admissions (`PARK` new candidates) while smoothly draining or parking weakest legacy lineages to `<= M`.\n".format(
+                wip_cap, wip_cap, res_cap, max_rev
+            )
+        )
+    elif pareto_on:
+        pareto_rule = (
+            "   - **Pareto Protection & WIP Cap (`M={}`)**: Any non-collapsed candidate with a clear gain on a secondary metric or diagnostic slice MUST NOT be permanently `KILL`ed (unless `--pareto-override-reason` proves leakage/spuriousness). Issue `DIAGNOSE`/`DEEPEN` if active focus lineages < `M={}`, OR `PARK` it into the Reserve Pool (capacity `{}`, max {} auto revisit) if focus slots are full. (Verify small-slice variance before protecting; override noisy gains via `--pareto-override-reason`.) If `wip_overflow_transition=true`, freeze new focus admissions while draining legacy lineages to `<= M`.\n".format(
+                wip_cap, wip_cap, res_cap, max_rev
+            )
+        )
+    else:
+        pareto_rule = (
+            "   - **Active Focus WIP Cap (`M={}`)**: Keep at most `M={}` concurrent focus lineages; close/park weaker ones or `PARK` new candidates into the Reserve Pool (capacity `{}`). If `wip_overflow_transition=true`, freeze new admissions while draining to `<= M`.\n".format(
+                wip_cap, wip_cap, res_cap
+            )
+        )
 
     body = (
         "You are the INDEPENDENT CCF-A AREA CHAIR CRITIC for Wave {wave:03d}.{light_note}\n"
         "You have ZERO sunk-cost attachment to previous code edits. Do NOT edit repo code and do NOT dispatch GPU jobs.\n"
-        "**TOKEN-SAVING RULE**: All state, eval SHA256 verification, and auto-ingested NAS metrics/diagnostics are "
+        "**TOKEN-SAVING RULE**: Focused state, eval SHA256 verification, and auto-ingested NAS metrics/diagnostics are "
         "already pre-fetched at 0 tokens below. Do NOT re-run `summary` or `verify-eval`, do NOT call `record-result` "
         "for nodes marked `[AUTO-INGESTED]`, and do NOT re-read `SKILL.md`/`exploration-ccfa.md`. Only open raw files "
         "or `{skill}/references/gatekeeper-critic.md` if an anomaly/unmatched run requires deeper inspection.\n\n"
@@ -658,18 +716,19 @@ def build_critic_prompt(
         "Mandatory Critic Rules:\n"
         "1. If any run is marked `[MANUAL-CHECK NEEDED]`, inspect its NAS outputs and record it via "
         "`python3 {state_script} record-result {state_flags} ...`.\n"
-        "2. Anti-False-Negative Checks:\n"
+        "2. Anti-False-Negative & Governance Checks:\n"
         "   - **Full & Silent Pre-Grokking**: NEVER `KILL` if `best_epoch` is near end, `continuous_proxy_late_slope` "
         "improves, or `weight_norm`/rank drifts under saturated train loss -> issue `EXTEND`.\n"
         "   - **Scale Inversion**: If a high-ceiling Tier-1 idea trails slightly at tiny Stage-A scale, prefer `DIAGNOSE` "
         "(2-point scaling probe) before `KILL`; accept verified `--scaling-evidence` for Stage-B promotion.\n"
         "   - **Pre-Kill Fidelity Gate**: NEVER `KILL` a Tier-1 node without `--fidelity-verified` confirming bug-free "
         "gradients/loss scale & native hyperparam sanity; otherwise issue `DIAGNOSE` first.\n"
+        "{pareto_rule}"
+        "{batch_rule}"
         "   - **Cross-Branch Synthesis**: Check Per-Slice Champions before `PIVOT`; suggest `A x B` synthesis if complementary.\n"
         "   - **Serendipity Alert**: Major unexpected secondary-axis breakthrough or universal SOTA flaw -> issue `REFRAME`.\n"
-        "   - **Lazy Reserve Pool (`PARK`)**: Strong slice highlight (`slice_highlight`), underpowered sample/seeds "
-        "(`underpowered_sample`), or positive mean trend (`positive_mean_trend`) while a stronger main branch runs -> "
-        "`PARK` with `--park-reason` & `--reopen-trigger` (max 1 revisit; NEVER re-park revisited nodes).\n"
+        "   - **Reserve Pool (`PARK`)**: Promising overflow or local highlight -> `PARK` with `--park-reason` & `--reopen-trigger` "
+        "(capacity `{res_cap}`, max {max_rev} auto revisit; NEVER re-park revisited nodes).\n"
         "   - **Problem-Focused Novelty**: Judge novelty primarily by whether the target problem/bottleneck is solved.\n"
         "3. Record binding verdict(s) (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`) via:\n"
         "   `python3 {state_script} record-review {state_flags} --wave {wave} --node-id <id> --verdict <V> ...`\n"
@@ -680,6 +739,10 @@ def build_critic_prompt(
         "Include `[IMPL:routine]` (for checkpoint EXTEND, config/hyperparam bracket, multi-seed scaling) "
         "OR `[IMPL:core]` (for new loss/architecture/mechanism code) inside `--directive`, and prefix with `[NEW_IDEA]` "
         "ONLY if a brand-new hypothesis/theory turn is truly required! Optionally append 1 concise `append-journal` calibration note.\n"
+        "For a pivot use --verdict PIVOT_LOCAL for a stopped variant with an actionable sibling, "
+        "PIVOT_BRANCH for mechanism changes, PIVOT_GLOBAL for a rejected core premise. "
+        "Use [REPLAN] for a short adjustment, [BREAKTHROUGH] for a surprising result needing deep analysis. "
+        "REFRAME still suspends for human review. Do not change a verdict for token savings.\\n"
         "4. Exit immediately once verdicts are recorded on NAS."
     ).format(
         wave=wave,
@@ -693,6 +756,10 @@ def build_critic_prompt(
         state_flags=rt_paths["state_flags"],
         run_ids=", ".join(run_ids) if run_ids else "(none)",
         evidence=inlined_evidence,
+        pareto_rule=pareto_rule,
+        batch_rule=batch_rule,
+        res_cap=res_cap,
+        max_rev=max_rev,
     )
     if human_directives_block:
         body = (
@@ -799,6 +866,7 @@ def build_builder_prompt(
     gpu_snapshot: str = "",
     human_directives_block: str = "",
     recovery_mode: str = "",
+    sched_cfg: Optional[Dict[str, Any]] = None,
 ) -> str:
     if recovery_mode == "alternative":
         research = (
@@ -812,7 +880,7 @@ def build_builder_prompt(
         ).format(**rt_paths)
     elif plans:
         research = (
-            "- Implement the approved Strategy plan in `{}` directly. Do NOT repeat literature exploration. "
+            "- Check the advisory plan in `{}` against current evidence. Do NOT repeat literature exploration. "
             "If it conflicts with mission/Critic/eval locks, stop before dispatch.\n"
         ).format(", ".join(plans))
     else:
@@ -825,6 +893,29 @@ def build_builder_prompt(
         "\n### 0-Token Idle-GPU Pre-Probe Snapshot\n{}\n".format(gpu_snapshot)
         if gpu_snapshot
         else ""
+    )
+    sc = sched_cfg or policy.DEFAULT_SCHEDULING
+    eff_reserve = policy.resolve_explore_gpu_reserve(sc.get("explore_gpu_reserve", "auto"), max_gpus)
+    focus_gpus = max(1, int(max_gpus or 1) - eff_reserve)
+    batch_on = bool(sc.get("batch_fill_gpus", True)) and int(max_gpus or 1) >= 2
+    batch_guidance = (
+        "- **MULTI-GPU BATCH-FILL (`max_gpus={cap}`, `focus_gpu_budget={fgpu}`, `explore_gpu_reserve={egpu}`)**:\n"
+        "  - **P0 (Mandatory Preemption)**: Any `starved_p0` `INCUBATE`/`DEEPEN` lineage (wait >= `{wait}` waves) MUST be dispatched FIRST in this wave — NEVER defer it behind screening backlogs or runtime-matching heuristics (starvation is strictly worse than straggler wait)!\n"
+        "  - **P1 (Active Focus WIP <= `{wip}` & Transition Drain)**: Fill up to `{fgpu}` GPU(s) with approved `INCUBATE`/`DEEPEN` jobs/ablations. If `wip_overflow_transition=true`, prioritize draining existing in-flight lineages (P0 starved first) and do NOT open new focus branches until count <= `{wip}`. If P0+P1 saturate focus slots, pause opening unrelated branches.\n"
+        "  - **P2 (Exploration Floor + Duration-Matched Packing)**: Reserve `{egpu}` GPU(s) for a fresh `new_mechanism` Stage-A pilot (MANDATORY when `new_family_due=true`), and pack remaining idle GPUs up to `{cap}` in this SAME wave with approved Stage-E screens or Reserve Pool revisits (`revisit_count < {rev}`). For normal P1/P2 packing, prefer grouping jobs of similar expected runtime (do not mix 2-min fast screens with multi-hour training when avoidable), EXCEPT P0 `starved_p0` which always dispatches immediately.\n"
+        "  - **Atomic `jobs.json` Packing (No Single-Manifest Lock)**: Prefer packing same-wave independent parallel jobs into ONE multi-job `jobs.json` via a single `remote_gpu.py dispatch --jobs-file`. When heterogeneous protocols require separate `run_id`s in the same wave, register ALL of them via `--active-run-ids run1,run2` and verify per-`run_id` manifests (NEVER assert `len(manifests) == 1` across a wave).\n"
+    ).format(
+        cap=max_gpus,
+        fgpu=focus_gpus,
+        egpu=eff_reserve,
+        wait=int(sc.get("max_wait_waves", 2)),
+        wip=int(sc.get("max_active_focus", 3)),
+        rev=int(sc.get("max_auto_revisits", 1)),
+    ) if batch_on else (
+        "- **Single-GPU Priority Tie-Break (`max_gpus=1`)**: Run `starved_p0` `INCUBATE`/`DEEPEN` FIRST (wait >= `{}` waves); if both `starved_p0` and `new_family_due` are active on 1 GPU, run `starved_p0` this wave and carry `new_family_due` to the very next wave. Respect WIP cap `M={}` (drain transition lineages first if `wip_overflow_transition=true`).\n".format(
+            int(sc.get("max_wait_waves", 2)),
+            int(sc.get("max_active_focus", 3)),
+        )
     )
 
     body = (
@@ -839,6 +930,7 @@ def build_builder_prompt(
         "### Inlined NAS State & Latest Critic Directives\n{summary_text}\n"
         "{gpu_block}\n"
         "Execution checklist:\n"
+        "{batch_guidance}"
         "{research}"
         "- For small convex binary logistic fits, snapshot {skill}/scripts/convex_logistic.py on NAS. "
         "Keep primary L-BFGS-B. On finite early/abnormal termination or excess gradient, call refine "
@@ -875,6 +967,7 @@ def build_builder_prompt(
         mission_digest=mission_digest or "(see mission.md)",
         summary_text=summary_text or "(run summary)",
         gpu_block=gpu_block,
+        batch_guidance=batch_guidance,
         research=research,
         skill=rt_paths["skill_dir"],
         state_script=rt_paths["state_script"],
@@ -1385,7 +1478,7 @@ def poll_any_active_run(
             return rid, notify_mode, 0, ev, json.dumps(ev)
         return rid, notify_mode, res.returncode, parsed, (res.stdout or res.stderr)
 
-    # Always load cluster config so cross-server jobs (e.g. control host monitoring peer GPU nodes)
+    # Always load cluster config so cross-server jobs (e.g. daemon on gpu-controller monitoring gpu-worker)
     # get accurate per-server GPU utilization over SSH, while same-host jobs probe locally!
     server_map = {}  # type: Dict[str, Dict[str, Any]]
     ssh_options = {}  # type: Dict[str, Any]
@@ -1738,6 +1831,11 @@ def build_email_progress_lines(
     return lines
 
 
+def project_evidence(tree, spec):
+    """Project adapters may supply previously verified summaries and exclusions only."""
+    return {}
+
+
 def _main_core(emit_ref: List[Any]) -> int:
     p = argparse.ArgumentParser(
         description="Event-driven 0-token CCF-A autoresearch daemon (multi-run NAS-persisted)."
@@ -1746,7 +1844,7 @@ def _main_core(emit_ref: List[Any]) -> int:
     p.add_argument(
         "--server",
         default=DEFAULT_CONTROL_SERVER if sys.platform == "darwin" else None,
-        help="Control server from cluster.json (optional; defaults to $CCF_AR_CONTROL_SERVER or auto-picks a reachable 'codex'-tagged server on macOS).",
+        help="Control server from cluster.json (defaults to 'gpu-controller' when invoked from macOS).",
     )
     p.add_argument("--config", help="Optional cluster.json path")
     p.add_argument("--local", action="store_true", help="Force direct local NAS access")
@@ -1755,8 +1853,8 @@ def _main_core(emit_ref: List[Any]) -> int:
         "--codex-mode",
         choices=["local", "remote"],
         default="remote" if sys.platform == "darwin" else "local",
-        help="Where Codex turns execute: defaults to 'local' on a Linux server with NAS mounted, "
-             "or 'remote' (delegated to a remote Linux control host via codex-remote) when invoked from macOS.",
+        help="Where Codex turns execute: defaults to 'local' when running on gpu-controller (Linux server), "
+             "or 'remote' (delegated to gpu-controller via codex-remote) when invoked from macOS.",
     )
     p.add_argument("--model", default=DEFAULT_MODEL)
     routing = p.add_mutually_exclusive_group(required=True)
@@ -1764,12 +1862,14 @@ def _main_core(emit_ref: List[Any]) -> int:
         "--profile",
         choices=list(PROFILES),
         help="REQUIRED (unless --reasoning-effort is explicitly set): User-selected reasoning tier "
-             "('economy' | 'balanced' | 'research-max'). Ask the user before launching!",
+             "('economy' | 'balanced' | 'research-max' | 'research-ultra'). Ask the user before launching!",
     )
     routing.add_argument(
         "--reasoning-effort",
         help="Alternative to --profile: explicitly pin one uniform effort for all turns (empty string to inherit config.toml)",
     )
+    p.add_argument("--role-context", action="store_true",
+                   help="Bounded same-role reuse for local Linux Strategy and Builder sessions")
     p.add_argument("--final-review-only", action="store_true",
                    help="One advisory simulated panel on an idle project, then exit without dispatch")
     p.add_argument("--service-tier", default=DEFAULT_TIER)
@@ -1815,8 +1915,18 @@ def _main_core(emit_ref: List[Any]) -> int:
     p.add_argument("--email-env", default=None, help="Private SMTP env file path (default: ~/.config/ccf-autoresearch/email.env)")
     p.add_argument("--email-events", default=None, help="Comma-separated email alert categories (default: needs_confirmation,unexpected_stop,finished,deadline)")
     p.add_argument("--dry-run", action="store_true", help="Validate state and print orchestration steps without executing")
+    p.add_argument("--research-mode", choices=policy.MODES, help="Must match the confirmed project contract")
+    p.add_argument("--max-active-focus", type=int, default=None, help="Max concurrent INCUBATE/DEEPEN lineages (default: 3)")
+    p.add_argument("--max-wait-waves", type=int, default=None, help="Waves before an approved focus lineage triggers P0 preemption (default: 2)")
+    p.add_argument("--reserve-capacity", type=int, default=None, help="Reserve Pool max capacity (default: 8)")
+    p.add_argument("--explore-gpu-reserve", default=None, help="GPUs reserved for new-family exploration: 'auto' or non-negative int")
+    p.add_argument("--new-family-cadence", type=int, default=None, help="Max consecutive waves without a fresh mechanism family (default: 4)")
+    p.add_argument("--no-pareto-protection", action="store_true", help="Disable Pareto Protection Gate on Critic KILL")
+    p.add_argument("--no-batch-fill", action="store_true", help="Disable multi-GPU same-wave batch-fill scheduling guidance")
     args = p.parse_args()
-    efforts = PROFILES.get(args.profile, {})
+    efforts = dict(PROFILES.get(args.profile, {}))
+    if efforts:
+        efforts["incremental"] = "medium" if args.profile == "economy" else "high"
 
     # Hard requirement: user MUST explicitly specify BOTH GPU cap AND duration/wave budget (unless read-only --final-review-only)!
     has_waves = args.max_waves is not None and int(args.max_waves) > 0
@@ -1891,6 +2001,20 @@ def _main_core(emit_ref: List[Any]) -> int:
         else:
             log_line("Mission Charter validated cleanly (0 red, 0 yellow, live NAS pre-flight OK).")
 
+    mission_meta = {}  # type: Dict[str, Any]
+    if bridge.isfile(paths["mission"]):
+        try:
+            _, mission_meta, _, _ = parse_mission_frontmatter(bridge.read_text(paths["mission"], default=""))
+        except Exception:
+            mission_meta = {}
+
+    research_mode = spec.get("research_mode") or "conservative"  # Legacy validated projects only
+    log_line("Research mode={} | confirmed history entries={}".format(research_mode, len(spec.get("mode_history", []))))
+    sched_cfg = policy.resolve_scheduling_config(spec, daemon_args=args, meta=mission_meta)
+    spec_sched_save = {k: v for k, v in sched_cfg.items() if k != "explore_gpu_reserve_effective"}
+    if not (args.dry_run or args.final_review_only) and spec.get("scheduling") != spec_sched_save:
+        spec["scheduling"] = spec_sched_save
+        bridge.write_json_atomic(paths["spec"], spec)
     # Require explicit GitHub repo confirmation whenever --sync-github is enabled
     effective_gh_repo = (args.github_repo or spec.get("github_repo") or "").strip()
     if args.sync_github:
@@ -1934,17 +2058,21 @@ def _main_core(emit_ref: List[Any]) -> int:
             ),
         )
 
+    email_status_str = "DISABLED (--no-email-notify)"
     if notify_email is not None and not args.no_email_notify:
         ecfg = notify_email.load_email_config(
             env_file=args.email_env, events_override=args.email_events
         )
         if ecfg["configured"]:
-            email_log(
-                "Email self-alerts ACTIVE via {}:{} (events={})".format(
-                    ecfg["host"], ecfg["port"], ",".join(ecfg["events"])
-                )
+            email_status_str = "ACTIVE via {}:{} (events={})".format(
+                ecfg["host"], ecfg["port"], ",".join(ecfg["events"])
             )
+            email_log("Email self-alerts " + email_status_str)
         else:
+            email_status_str = "INACTIVE ({}; {})".format(
+                "disabled" if ecfg["disabled"] else "missing credentials",
+                ecfg["env_file"],
+            )
             email_log(
                 "Email self-alerts INACTIVE ({}; configure {} to enable)".format(
                     "disabled" if ecfg["disabled"] else "missing credentials",
@@ -1953,6 +2081,12 @@ def _main_core(emit_ref: List[Any]) -> int:
             )
     elif args.no_email_notify:
         email_log("Email self-alerts DISABLED by --no-email-notify.")
+
+    launch_table = policy.format_launch_config_table(
+        spec, sched_cfg=sched_cfg, daemon_args=args, meta=mission_meta, email_status=email_status_str
+    )
+    for tbl_ln in launch_table.splitlines():
+        log_line(tbl_ln)
 
     email_sent = [False]
 
@@ -2013,7 +2147,36 @@ def _main_core(emit_ref: List[Any]) -> int:
 
     emit_ref[0] = emit_email
 
+    role_contexts = RoleContexts() if (
+        args.role_context and args.local and args.codex_mode == "local"
+        and sys.platform.startswith("linux") and not args.dry_run) else None
+    log_line("Context policy: focused summaries, role reuse={}, independent reviews".format(
+        "enabled" if role_contexts else "disabled"))
+
+    def budget():
+        return dict(max_gpus=args.max_gpus, remaining_waves=(
+            max(0, args.max_waves-waves_executed) if has_waves else None),
+            remaining_seconds=(max(0,int(start_ts+args.max_hours*3600-time.time())) if has_hours else None))
+
     def turn(stage, role, number, prompt):
+        prefix = ""
+        context = None
+        if stage in ("strategy", "incremental", "core", "routine", "critic", "critic_light"):
+            # Move constant material ahead of wave-specific inputs. Do not repeat the digest.
+            digest = build_mission_digest(bridge, paths)
+            if digest and digest in prompt:
+                prefix = "Shared project charter digest (current contract)\n" + digest + "\n\n"
+                prompt = prompt.replace(digest, "(see shared project charter above)", 1)
+            if role_contexts and role in ("builder", "strategy"):
+                contract = (bridge.sha256_file(paths["mission"]), args.profile,
+                            format_human_directives_block(bridge, paths),
+                            bridge.sha256_file(paths["spec"]))
+                context = (role_contexts, role, number, contract)
+
+        if research_mode == "aggressive" and stage != "debug" and not args.final_review_only:
+            prompt = prompt.replace("DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME",
+                                    "EXPLORE | INCUBATE | DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME")
+            prompt += policy.role_prompt(spec, bridge.read_json(paths["tree"]), number, role)
         effort = efforts.get(stage, args.reasoning_effort)
         label = "profile={} model={} tier={} role={} stage={} effort={}".format(
             args.profile or "fixed",
@@ -2039,10 +2202,19 @@ def _main_core(emit_ref: List[Any]) -> int:
         rc, out, err = invoke_codex_turn(
             prompt, codex_cwd, args.codex_mode, rgo_script, args.model, effort, args.service_tier,
             config_path=args.config, server=args.server, dry_run=args.dry_run,
-            timeout=remaining, max_retries=retries_allowed,
+            timeout=remaining, max_retries=retries_allowed, context=context, context_prefix=prefix,
         )
         if not args.dry_run:
             save_turn_log_on_nas(bridge, paths, number, role, rc, out, label + "\n" + err)
+            try:
+                usage = record_usage(bridge, paths["root"], codex_cwd, err, number, role,
+                                     stage, effort, rc, args.local and args.codex_mode=="local")
+                if usage["available"]:
+                    log_line("Usage wave={} role={} uncached={} cached={} output={} hit={:.1%}".format(
+                        number,role,usage["uncached_input"],usage["cached_input_tokens"],
+                        usage["output_tokens"],usage["hit_rate"]))
+            except Exception as exc:
+                log_line("Usage unavailable: {}".format(str(exc)[:140]))
         return rc, out, err
 
     def advisory(
@@ -2606,12 +2778,25 @@ def _main_core(emit_ref: List[Any]) -> int:
             previous_reviews = len(tree.get("reviews", []))
             c_stage = choose_critic_stage(tree, ingested_node_ids, completed_runs) if args.profile else "critic"
             summary_for_critic = format_summary_text(
-                bridge, spec, tree, runtime=runtime, show_reserve=False, journal_tail_lines=15
+                bridge, spec, tree, runtime=runtime, show_reserve=False, journal_tail_lines=8, focus_ids=ingested_node_ids, max_gpus=args.max_gpus
             )
             log_line(
                 "Launching isolated single CRITIC turn (Wave {:03d}, stage={}, completed_runs={})...".format(
                     next_wave, c_stage, [r.get("run_id") for r in completed_runs]
                 )
+            )
+            evidence = project_evidence(tree, spec)
+            critic_sched = policy.analyze_scheduling_state(
+                tree, spec, next_wave, max_gpus=args.max_gpus, sched_cfg=sched_cfg
+            )
+            summary_for_critic += planner.brief(
+                dict(
+                    memory=planner.memory(tree, next_wave, []),
+                    project=evidence,
+                    budget=budget(),
+                    scheduling=critic_sched,
+                ),
+                critic=True,
             )
             critic_prompt = build_critic_prompt(
                 rt_paths,
@@ -2624,6 +2809,9 @@ def _main_core(emit_ref: List[Any]) -> int:
                 evidence_packet=evidence_packet,
                 critic_stage=c_stage,
                 human_directives_block=human_block,
+                max_gpus=args.max_gpus,
+                sched_cfg=sched_cfg,
+                research_mode=research_mode,
             )
             rc, out, err = turn(c_stage, "critic", next_wave, critic_prompt)
             if rc != 0:
@@ -2705,13 +2893,17 @@ def _main_core(emit_ref: List[Any]) -> int:
                 return 0
             frontier_exhausted = len(get_active_frontier_nodes(full_tree)) == 0
             reserve_count = len(get_reserve_pool_nodes(full_tree))
-            groups = planning_groups(
-                tree, next_wave, efforts, active_human_directives=unconsumed_human
-            )
+            info = planner.snapshot(bridge,paths,spec,full_tree,next_wave,args.max_gpus,
+                                    unconsumed_human,get_active_frontier_nodes(full_tree),budget(),
+                                    project_evidence(full_tree,spec))
+            route = info["route"]
+            groups = planning_groups(full_tree,next_wave,efforts,unconsumed_human,route=route)
+            log_line("Planning Wave {:03d} L{} {}".format(next_wave,route["level"],route["reasons"]))
+            queue, warning = None, ""
             strategy_note = ""
             if groups:
                 summary_for_plan = format_summary_text(
-                    bridge, spec, full_tree, runtime=runtime, show_reserve=False, journal_tail_lines=15
+                    bridge, spec, full_tree, runtime=runtime, show_reserve=False, journal_tail_lines=8, focus_ids=ingested_node_ids, max_gpus=args.max_gpus
                 )
                 for group in groups:
                     rc, path, note = advisory(
@@ -2722,7 +2914,7 @@ def _main_core(emit_ref: List[Any]) -> int:
                         frontier_exhausted=frontier_exhausted,
                         reserve_count=reserve_count,
                         mission_digest=mission_digest,
-                        summary_text=summary_for_plan,
+                        summary_text=summary_for_plan + planner.brief(info),
                         human_directives_block=human_block,
                     )
                     if rc:
@@ -2748,12 +2940,26 @@ def _main_core(emit_ref: List[Any]) -> int:
                         return rc
                     plans.append(path)
                     strategy_note = note
-            # If `strategy` ran this wave, determine Builder tier strictly from `strategy_note` (default `core`)
-            # rather than inheriting a stale `[IMPL:routine]` tag from another node's Critic directive.
+            if not args.dry_run:
+                if groups == [["strategy"]]:
+                    try:
+                        queue = planner.parse_note(strategy_note,full_tree,spec,args.max_gpus)
+                    except (ValueError, TypeError, KeyError) as exc:
+                        warning = str(exc)[:180]
+                        log_line("Queue rejected, retaining prior valid cards and the advisory note: "+warning)
+                planner.persist(bridge,info,queue,plans[-1] if plans else "",warning)
+                if queue:
+                    info["queue"] = planner.queue_view(queue,full_tree,spec,args.max_gpus,
+                                                       info["project"].get("unavailable",[]))
+                    route["candidates"] = [it["id"] for it in info["queue"]
+                                           if it["state"] in ("candidate","recheck_gate")]
             stage = builder_stage(strategy_note, None if groups else wave_reviews)
+            if (not groups and route["screens"] and all(
+                    r["verdict"] in ("EXPLORE","PIVOT","KILL","PARK") for r in wave_reviews)):
+                stage = "routine"
 
         # Keep dispatch in the existing guarded Builder only.
-        log_line("Launching isolated BUILDER turn (Wave {:03d}, stage={})...".format(next_wave, stage))
+        log_line("Launching BUILDER turn (Wave {:03d}, stage={})...".format(next_wave, stage))
         runtime = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
         if (runtime["active_run_ids"] or int(runtime.get("wave", 0)) != wave
                 or str(runtime.get("phase")).startswith(("BLOCKED", "REFRAME"))):
@@ -2817,14 +3023,28 @@ def _main_core(emit_ref: List[Any]) -> int:
                 break
             summary_for_builder = format_summary_text(
                 bridge, spec, bridge.read_json(paths["tree"]), runtime=runtime,
-                show_reserve=False, journal_tail_lines=10
+                show_reserve=False, journal_tail_lines=6, focus_ids=ingested_node_ids, max_gpus=args.max_gpus
             )
+            if args.profile:
+                info["budget"] = budget()
+                summary_for_builder += planner.brief(info)
+                summary_for_builder += (
+                    "\nDispatch by strict priority (pack parallel idle GPUs up to max_gpus when independent tasks exist): "
+                    "P0 starved INCUBATE/DEEPEN FIRST; P1 active focus up to M; P2 reserve explore_gpu_reserve_effective "
+                    "GPU(s) for fresh new_mechanism when due/available and pack remaining spare GPUs with approved Stage-E/Reserve revisits. "
+                    "Recheck every condition, evidence, resource cap, ledger and gate. Skip stale plans. "
+                    "For a queued A experiment submit add-node --plan-id ID --method-family FAMILY "
+                    "--exploration-track TRACK with matching parent. For other new nodes pass --config-json "
+                    "with method settings and seeds. Never register a screen as a source node. "
+                    "After three stagnant screens prioritize a distinct source mechanism. "
+                    "Never let the screening backlog crowd out high-risk work or planned falsification.")
             builder_prompt = build_builder_prompt(
                 rt_paths, args.project_dir, repo_dir, next_wave, args.max_gpus,
                 plans=plans, recovery_mode=mode,
                 mission_digest=mission_digest, summary_text=summary_for_builder,
                 eval_status=eval_status_str, gpu_snapshot=fetch_idle_gpu_snapshot(rgo_script, args),
                 human_directives_block=human_block,
+                sched_cfg=sched_cfg,
             )
             role = "builder"
             if mode:

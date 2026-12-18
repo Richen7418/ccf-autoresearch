@@ -1,5 +1,9 @@
 ---
-control_server: <control_server>
+research_mode: <conservative|aggressive>
+mode_confirmed_by_user: <explicit-user-confirmation-required>
+development_domains: []
+confirmation_domains: []
+control_server: gpu-controller
 project_dir: /mnt/nas/projects/<project_name>
 repo_dir: /mnt/nas/projects/<project_name>/repo
 dataset_nas_path: /mnt/nas/datasets/<dataset_name>
@@ -20,25 +24,36 @@ max_gpus: <K>
 max_hours: <H>
 max_waves: <N>
 github_repo: <owner/repo|none>
-profile: <economy|balanced|research-max>
+profile: <economy|balanced|research-max|research-ultra>
 reasoning_effort: ""
 model: gpt-6.3-astra
 service_tier: ""
+# Optional scheduling governance overrides (defaults shown; surfaced in launch confirmation table):
+max_active_focus: 3
+max_wait_waves: 2
+incubation_trials: 3
+reserve_capacity: 8
+max_auto_revisits: 1
+explore_gpu_reserve: auto
+new_family_cadence: 4
+pareto_protection: true
+batch_fill_gpus: true
 ---
 
 # CCF-A Autoresearch Mission Charter (任务书模板)
 
 > **落盘前强制校验闭环**：
+> 每个新项目必须先请用户明确选择保守或激进模式。不得沿用其他项目的选择，也不得根据推理档位猜测。确认后填入对应英文值并将 mode_confirmed_by_user 设为 true。分别列出获准开发域和全新确认域。激进模式需约定局部信号、探索预算及确认条件。
 > 1. 用户可直接口述需求或提供半成品草稿；Codex 先在对话中整理为上方 YAML Frontmatter + 下方中文正文，**不要先写盘**。
 > 2. 运行 `python3 scripts/research_state.py validate-mission --mission-file - --offline` 进行离线体检，按 **🔴 红灯必改项** 与 **🟡 黄灯科研建议** 逐项提示修改并给出补全选项，**有问题先和用户讨论**。
 > 3. 用户确认无误后，再运行实机预检并原子落盘至 NAS：
->    `python3 scripts/research_state.py validate-mission --mission-file - --project-dir /mnt/nas/projects/<name> --write-to-nas`
+>    `python3 scripts/research_state.py validate-mission --mission-file - --project-dir /mnt/nas/projects/<name> --research-mode <USER_SELECTED_MODE> --write-to-nas`
 > 4. `research_daemon.py` 启动时也会自动复验 `<project_dir>/.autoresearch/mission.md`（🔴 红灯阻断，🟡 黄灯醒目提示放行；加 `--strict-mission` 可连黄灯也阻断）。
 
 ---
 
-## 1. NAS 路径与运行环境（必填，推荐在直挂 NAS 的 Linux 控制节点运行）
-- **控制节点**：`<control_server>`（直挂共享 NAS，守护进程跑在控制节点的 `tmux` 里，通过 `$remote-gpu-orchestrator` 跨全集群调度空闲卡）
+## 1. NAS 路径与运行环境（必填，默认在 `gpu-controller` 控制节点运行）
+- **默认控制节点**：`gpu-controller`（直挂 NAS `/mnt/nas`，守护进程跑在 `gpu-controller` 的 `tmux` 里，通过 `$remote-gpu-orchestrator` 跨全集群调度空闲卡）
 - **NAS 项目根目录 (`project_dir`)**：`/mnt/nas/projects/<project_name>`
 - **NAS 代码仓路径 (`repo_dir`)**：`/mnt/nas/projects/<project_name>/repo`
 - **数据集 NAS 路径 & Scratch Key**：`/mnt/nas/datasets/<dataset_name>`（`dataset_key`: `<dataset_key>`）
@@ -71,13 +86,25 @@ service_tier: ""
 - **已踩过的坑 / 已证伪的死路（避免重跑）**：列出之前试过无效的方向
 - **当前正在运行的 `run_id`**（若有）：`run_...`
 
-## 7. 启动前必确认项（5 项缺一不可，顶部 Frontmatter 与脚本硬门禁双向校验）
+## 7. 启动前必确认项（6 项缺一不可，顶部 Frontmatter 与脚本硬门禁双向校验）
+- **研究模式（必填）** 每个新项目由用户明确选择 conservative 或 aggressive，禁止默认。
 - **最大并发用卡数 (`max_gpus`)【必填】**：正整数，如 `2`（超额会被守护脚本硬拦截）
 - **持续时长或波次上限 (`max_hours` / `max_waves`)【至少填一项】**：如 `max_hours: 12` 或 `max_waves: 6`（另一项可留 `null` 或 `0`）
 - **实验存档的 GitHub 项目 (`github_repo`)【必填】**：明确写 `owner/repo` 或完整 URL（如暂不推 GitHub 请显式写 `none`）
-- **推理算力档位 (`profile` 或 `reasoning_effort`)【必填】**：三选一显式指定 `economy` / `balanced` / `research-max`（已全档合并 `explore+idea` 为单次 `strategy`、合并 `design` 进 `builder`、去掉冗余 `analysis` 回合并引入 0-Token 证据包与 `critic_light`）：
+- **推理算力档位 (`profile` 或 `reasoning_effort`)【必填】**：四选一显式指定 `economy` / `balanced` / `research-max` / `research-ultra`（已全档合并 `explore+idea` 为单次 `strategy`、合并 `design` 进 `builder`、去掉冗余 `analysis` 回合并引入 0-Token 证据包与 `critic_light`）：
   - `economy`（🟢 省钱档：战略探索+Idea `Medium`，关键 Critic/终审 `High`，轻量复核/核心实现 `Medium`，常规码/Debug `Low`）
   - `balanced`（🔵 均衡档：战略探索+Idea/关键 Critic/终审 `XHigh`，轻量复核/核心实现 `High`，常规码/Debug `Medium`）
-  - `research-max`（🟣 科研旗舰档：战略探索+Idea/终审 **`Ultra`**，关键 Critic **`Max`**，轻量复核/核心实现 `High`，常规码/Debug `Medium`）
-- **模型与加速（可选）**：默认 `model: gpt-6.3-astra`（若需继承控制节点 `~/.codex/config.toml` 的默认模型可填 `""`）；通宵挂机默认标准档 `service_tier: ""`（省 33%–50% 成本，仅交互调试需要加速时设 `priority`）
-- **看门狗与故障模式（可选）**：默认 `--stall-minutes 25 --nan-kill-lines 5`。已授权无人值守时，Stage A 的普通工程故障默认自动修复，同一节点更换运行编号后仍累计，默认最多 2 次。显存不足、数据或评测风险、未知错误、数值发散、进程失联或卡死、Stage B 故障均暂停复核。如需所有失败都只读诊断，加 `--pause-on-failure`。
+  - `research-max`（Max）创新构思、深度评审和终审用 Max，常规评审和核心实现用 High，常规实现和排错用 Medium。
+  - `research-ultra`（Ultra）创新构思、深度评审和终审用 Ultra，常规评审和核心实现用 Max，常规实现和排错用 High。
+- **模型与加速（可选）**：默认 `model: gpt-6.3-astra`（在 `gpu-controller` 若需继承其默认配置可填 `""`）；通宵挂机默认标准档 `service_tier: ""`（省 33%–50% 成本，仅交互调试需要加速时设 `priority`）
+- **调度防饿死与并发治理（可选，默认展示在启动参数确认表中供用户核对）**：
+  - `max_active_focus: 3`（同时在研 `INCUBATE`/`DEEPEN` 谱系上限 `M`）、`max_wait_waves: 2`（超 2 波未跑自动 P0 强制抢占）、`incubation_trials: 3`（单谱系孵化上限）
+  - `reserve_capacity: 8`（候选池上限，优先淘汰被前沿严格支配项）、`max_auto_revisits: 1`（每节点自动最多复审 1 次）
+  - `explore_gpu_reserve: auto`（`>=4` 卡留 2 张探索专卡、`2–3` 卡留 1 张、单卡留 0 张）、`new_family_cadence: 4`（连续 4 波无新机制家族强制插入）
+  - `pareto_protection: true`（主指标未崩且任一次指标/切片有明确增益时禁直接 `KILL`）、`batch_fill_gpus: true`（多卡空闲时同波批量填槽并发）
+- **看门狗与故障模式（可选）**。默认 `--stall-minutes 25 --nan-kill-lines 5`。已授权无人值守时，Stage A 的普通工程故障默认自动修复，同一节点更换运行编号后仍累计，默认最多 2 次。显存不足、数据或评测风险、未知错误、数值发散、进程失联或卡死、Stage B 故障均暂停复核。如需所有失败都只读诊断，加 `--pause-on-failure`。
+
+
+## 规划与证据
+
+按 [分级规划](planning.md) 区分局部、分支和全局转向。记录方案的假设、对照、触发条件、失败分支、资源与去重配置。规划队列只提供候选，执行前重查授权与证据。保留最近三波进展、长期发现和原始档案，逐波记录用量。明确开发域判据和反证标准，独立评审、数据边界及预算始终有效。

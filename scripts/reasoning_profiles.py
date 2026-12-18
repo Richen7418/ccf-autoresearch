@@ -1,6 +1,6 @@
-"""Token-optimized 3-tier dynamic reasoning effort presets & lean wave router for ccf-autoresearch.
+"""Token-optimized 4-tier dynamic reasoning effort presets & lean wave router for ccf-autoresearch.
 
-Upgrades across ALL 3 compute tiers (`economy`, `balanced`, `research-max`):
+Upgrades across ALL 4 compute tiers (`economy`, `balanced`, `research-max`, `research-ultra`):
   - Eliminates redundant `analysis` LLM turn (0-token Python pre-bundles metrics/diagnostics/summary/eval locks).
   - Splits Critic into `critic` (key scientific decisions: Stage-B promotion, KILL, PIVOT, REFRAME)
     vs. `critic_light` (routine unconverged EXTEND / all-crashed / baseline fallback) so Max/XHigh is
@@ -26,7 +26,7 @@ if SCRIPT_DIR not in sys.path:
 from research_state import get_active_frontier_nodes, get_reserve_pool_nodes  # noqa: E402
 
 
-# Lean stage routing across all 3 compute tiers:
+# Lean stage routing across all 4 compute tiers:
 #   strategy     -> 合并: 方向探索 + 跨领域文献调研 + 核心 Idea 设计 + 数学/理论分析 (仅在首波/PIVOT/前沿耗尽/[NEW_IDEA]触发)
 #   critic       -> 关键科学裁决 (Stage-B 晋级 / Tier-1 KILL / PIVOT / 跨分支综合 / REFRAME)
 #   critic_light -> 轻量复核 (未收敛续跑 EXTEND / 全崩溃排查 / 无法自动匹配的基线)
@@ -55,12 +55,21 @@ PROFILES = {
         final="xhigh",
     ),
     "research-max": dict(
-        strategy="ultra",
+        strategy="max",
         critic="max",
         critic_light="high",
         core="high",
         routine="medium",
         debug="medium",
+        final="max",
+    ),
+    "research-ultra": dict(
+        strategy="ultra",
+        critic="ultra",
+        critic_light="max",
+        core="max",
+        routine="high",
+        debug="high",
         final="ultra",
     ),
 }
@@ -132,49 +141,13 @@ def choose_critic_stage(tree, ingested_node_ids, completed_runs):
 HITL_TRIGGER_ACTIONS = ("promote_reserve", "prioritize", "guide", "resolve_reframe", "request_stage_b")
 
 
-def planning_groups(tree, wave, efforts, active_human_directives=None):
-    """Schedule ONLY a single unified `strategy` turn when new direction/idea synthesis is genuinely needed.
-
-    Token-saving invariants:
-      - `design` is merged into `builder` (zero extra design-only cold-start turns).
-      - `explore + idea` are merged into ONE `strategy` turn (zero Ultra+Max double cold-start).
-      - Active-Frontier-First: if any node in this wave has `DEEPEN`/`EXTEND`/`DIAGNOSE` (and no explicit
-        `[NEW_IDEA]` or `PIVOT`), sibling `PARK`/`KILL` verdicts do NOT trigger a `strategy` turn!
-      - Pending unconsumed HITL directives requiring exploration/planning force one `strategy` turn.
-    """
-    reviews = [r for r in tree.get("reviews", []) if r.get("wave") == wave]
-    verdicts = {r["verdict"] for r in reviews}
-    if "REFRAME" in verdicts:
-        raise ValueError("REFRAME requires human review")
-
-    if active_human_directives:
-        for hd in active_human_directives:
-            if (
-                str(hd.get("status") or "active") == "active"
-                and hd.get("consumed_wave") is None
-                and str(hd.get("action") or "guide").lower() in HITL_TRIGGER_ACTIONS
-            ):
-                return [["strategy"]]
-
-    active_frontier = get_active_frontier_nodes(tree)
-    frontier_exhausted = len(active_frontier) == 0
-    stalled = any(
-        tree.get("nodes", {}).get(r["node_id"], {}).get("strikes", 0) >= 2
-        for r in reviews
-    )
-    explicit_new_idea = any("[NEW_IDEA]" in (r.get("directive") or "") for r in reviews)
-    all_dead_or_parked = bool(verdicts) and verdicts.issubset({"KILL", "PARK"})
-
-    if (
-        not reviews
-        or "PIVOT" in verdicts
-        or stalled
-        or frontier_exhausted
-        or explicit_new_idea
-        or all_dead_or_parked
-    ):
-        return [["strategy"]]
-    return []
+def planning_groups(tree, wave, efforts, active_human_directives=None, route=None):
+    """Translate a verified route to zero or one advisory call."""
+    if route is None:
+        from research_planner import decision
+        route = decision(tree, {}, wave, {}, [], active_human_directives or [],
+                         frontier=get_active_frontier_nodes(tree))
+    return {0: [], 1: [["incremental"]], 2: [["strategy"]]}[route["level"]]
 
 
 def builder_stage(note="", reviews=None):
@@ -200,7 +173,7 @@ def builder_stage(note="", reviews=None):
         if found:
             return found
         verdicts = {r.get("verdict") for r in revs}
-        if verdicts and verdicts.issubset({"EXTEND", "DIAGNOSE"}):
+        if verdicts and verdicts.issubset({"EXTEND", "DIAGNOSE", "EXPLORE"}):
             return "routine"
     return "core"
 
@@ -220,20 +193,31 @@ def advisory_prompt(
     summary_text="",
     human_directives_block="",
 ):
+    max_cards = max(5, min(int(max_gpus or 5), 8))
     if frontier_exhausted and reserve_count > 0:
         reserve_clause = (
             "IMPORTANT: The active frontier is EXHAUSTED and the Reserve Pool has {} parked candidate(s) "
             "(auto-expanded in the inlined summary below). FIRST evaluate whether reopening the top-priority "
-            "parked candidate (`reopen-node` in Builder — max 1 revisit) beats opening a brand-new cold direction; "
+            "parked candidate (`reopen-node` in Builder — max 1 auto revisit) beats opening a brand-new cold direction; "
             "if none qualifies, pivot to fresh cross-domain mining. "
         ).format(reserve_count)
     else:
         reserve_clause = (
-            "Active frontier still has live work; DO NOT divert into the Reserve Pool unless new evidence "
-            "explicitly matched a parked node's `reopen_trigger`. "
+            "Follow strict governance priority: (1) P0 STARVED (`starved_p0` in scheduling brief) comes FIRST; "
+            "(2) keep active focus lineages (`INCUBATE`/`DEEPEN`) <= `max_active_focus` (pause opening extra focus branches "
+            "if focus is full, and queue Pareto overflow in the Reserve Pool instead); "
+            "(3) if `new_family_due` is true or spare exploration GPU(s) are reserved (`explore_gpu_reserve_effective >= 1`), "
+            "include a fresh `new_mechanism` pilot; (4) do NOT touch the Reserve Pool unless focus slots open, "
+            "frontier is exhausted, or new evidence matched a `reopen_trigger`. "
         )
 
     tasks = {
+        "incremental": (
+            "L1 branch update. Use existing evidence, current cards and negative results. "
+            "No new literature sweep. Write one conditional, falsifiable adjustment, matched control, "
+            "termination condition and budget. Start with Implementation: routine or Implementation: core. "
+            "Stay within 250 words. Do not issue verdicts or edit the queue."
+        ),
         "strategy": (
             "UNIFIED STRATEGY + CORE IDEA + EXPERIMENT SPEC TURN (replaces separate explore/idea/design turns).\n"
             + reserve_clause
@@ -248,8 +232,17 @@ def advisory_prompt(
             "calibration bracket if needed, full-convergence epoch horizon (NO artificial epoch truncation), fidelity "
             "checks, and Stage-A/B gate constraints.\n"
             "4. Start the note with `Implementation: routine` (configs/wiring/checkpoint resume/standard code) "
-            "OR `Implementation: core` (new losses/gradients/architectures/mechanisms)."
-        ),
+            "OR `Implementation: core` (new losses/gradients/architectures/mechanisms).\n"
+            "5. L2 innovation review & Multi-GPU Batch-Fill: Consider hidden failure modes and new families even if there is a ready screen. "
+            "Use the track deficit. Preserve a genuinely high-risk exploration path. Avoid repeating mined work. "
+            "When `limit >= 2`, emit enough independent ready cards (up to {max_cards}) so Builder can pack idle GPUs in parallel. "
+            "Finish the note with BEGIN_QUEUE on its own line, a strict JSON array of 3-{max_cards} distinct priority-ordered "
+            "advisory cards, then END_QUEUE on its own line. Every card must have nonempty strings family, hypothesis, "
+            "basis, design, expected, falsifier, when, fallback, stage (A or E), track (new_mechanism, incubation, "
+            "cross_branch, high_risk, refutation), parent (existing node ID or null), gpus (positive integer within cap), "
+            "config (nonempty JSON object). E requires an existing unscreened A parent in aggressive mode. "
+            "No B or C cards. No unsupported authority. Keep the prose short."
+        ).replace("{max_cards}", str(max_cards)),
         "final": (
             "Simulate three independent CCF-A reviewer perspectives (Methodology/Theory, Empirical/Ablation, "
             "Significance/Novelty) plus an Area Chair meta-review. Cite exact node/run IDs from the NAS evidence, "
