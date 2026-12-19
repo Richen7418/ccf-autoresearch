@@ -177,11 +177,22 @@ def decision(tree, spec, wave, previous, queue, human=(), submitted=(), frontier
         reasons.append("breakthrough")
     starved_set = set(sched.get("starved_p0") or [])
     if starved_set:
-        covered_starved = (
-            any(q.get("parent") in starved_set for q in ready)
-            or any(r.get("node_id") in starved_set for r in active)
-        )
-        if not covered_starved:
+        def _has_exec_directive(nid):
+            nd = nodes.get(nid) or {}
+            if str(nd.get("status") or "") in CLOSED:
+                return False
+            dr = str(nd.get("critic_directive") or "").strip()
+            return bool(dr) and "[NEW_IDEA]" not in dr and "[REPLAN]" not in dr
+        uncovered_starved = [
+            nid
+            for nid in starved_set
+            if not (
+                any(q.get("parent") == nid for q in ready)
+                or any(r.get("node_id") == nid for r in active)
+                or _has_exec_directive(nid)
+            )
+        ]
+        if uncovered_starved:
             reasons.append("starved_p0")
     if sched.get("new_family_due"):
         has_new_card = any(q.get("track") == "new_mechanism" for q in ready)
@@ -260,7 +271,8 @@ def memory(tree, wave, queue):
 
 def contract_key(spec):
     return digest([spec.get(k) for k in ("project_dir","research_mode","development_domains",
-                      "confirmation_domains","eval_locks","primary_metric","direction","mode_history")])
+                      "confirmation_domains","eval_locks","primary_metric","direction","mode_history",
+                      "stage_b_suites","stage_c_blind_suites","scheduling")])
 
 
 def snapshot(bridge, paths, spec, tree, wave, cap, human, frontier, budget, extra=None):
@@ -322,7 +334,7 @@ def brief(info, critic=False):
         batch_on = bool(sched.get("batch_fill_gpus", True)) if sched else True
         batch_n = min(len(candidates), max_gpus) if (batch_on and max_gpus > 1) else 1
         view.update(route=info["route"], next_card=candidates[:1],
-                    alternatives=[[x["id"],x["family"],x["when"][:90]] for x in candidates[batch_n:]])
+                    alternatives=[[x["id"],x["family"],x["when"][:70]] for x in candidates[batch_n:]])
         if batch_n > 1:
             view["batch_cards"] = candidates[:batch_n]
         if info["old"].get("queue_warning"):

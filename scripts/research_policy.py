@@ -1012,7 +1012,7 @@ def role_prompt(spec, tree, wave, role):
     return """
 [Active research policy: aggressive, independent of reasoning effort]
 %s
-Read references/aggressive.md in the active ccf-autoresearch skill. Stage E is frozen, low-cost
+Active aggressive rules and CLI flags are pre-inlined above; do NOT cat SKILL.md, references/*.md, or scripts/*.py unless troubleshooting an error. Stage E is frozen, low-cost
 development inference only on these authorized domains: %s. Never train, fit thresholds or
 calibrate on them. No implicit domain access. Preserve locks, leakage checks and all evidence.
 EXPLORE permits a faithful Stage A candidate to be screened even with negative source gain.

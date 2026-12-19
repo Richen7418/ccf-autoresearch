@@ -333,8 +333,8 @@ class TestSchedulingGovernance(unittest.TestCase):
         tree = {
             "nodes": {
                 "baseline_stage_a": {"is_baseline": True, "stage": "A", "status": "keep"},
-                "w028": {
-                    "node_id": "w028",
+                "cand_p0": {
+                    "node_id": "cand_p0",
                     "parent_id": "baseline_stage_a",
                     "stage": "A",
                     "status": "completed",
@@ -345,7 +345,7 @@ class TestSchedulingGovernance(unittest.TestCase):
                     "exploration_track": "new_mechanism",
                 },
             },
-            "reviews": [{"wave": 5, "node_id": "w028", "verdict": "INCUBATE", "directive": "[IMPL:core] test"}],
+            "reviews": [{"wave": 5, "node_id": "cand_p0", "verdict": "INCUBATE", "directive": "[IMPL:core] test"}],
         }
         cards = [
             {
@@ -367,13 +367,13 @@ class TestSchedulingGovernance(unittest.TestCase):
             }
             for i in range(4)
         ]
-        # Wave 7: w028 waited 2 waves and none of `cards` targets parent='w028' -> L2 starved_p0
+        # Wave 7: cand_p0 waited 2 waves and none of `cards` targets parent='cand_p0' -> L2 starved_p0
         r = rp.decision(tree, spec, 7, {"last_deep": 6}, cards, cap=10)
         self.assertEqual(r["level"], 2)
         self.assertIn("starved_p0", r["reasons"])
 
-        # Once a card targets parent='w028', route stays L0 (ready to dispatch immediately) and brief exposes batch_cards
-        cards[0]["parent"] = "w028"
+        # Once a card targets parent='cand_p0', route stays L0 (ready to dispatch immediately) and brief exposes batch_cards
+        cards[0]["parent"] = "cand_p0"
         cards[0]["track"] = "incubation"
         r2 = rp.decision(tree, spec, 7, {"last_deep": 6}, cards, cap=10)
         self.assertEqual(r2["level"], 0)

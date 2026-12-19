@@ -6,6 +6,7 @@ All project state stays 100% on NAS (direct POSIX mount or SSH via cluster.json)
 """
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -40,6 +41,27 @@ VALID_HITL_ACTIONS = (
     "promote_reserve",
     "resolve_reframe",
     "clear_block",
+)
+
+CLI_CHEAT_SHEET = (
+    "### research_state.py CLI Quick Reference (do NOT inspect scripts/*.py source)\n"
+    "- Batch register nodes (atomic, stdin): `add-nodes-batch --project-dir <DIR> --local --file - <<'EOF'` "
+    "(JSON array; item keys mirror add-node flags with underscores)\n"
+    "- Single node: `add-node --project-dir <DIR> --node-id <ID> --parent-id <PID> --title <T> --tier <1|2|3> --stage <A|B> "
+    "--hypothesis <H> --bottleneck <B> --expected-signature <E> --falsification <F> --method-family <M> "
+    "--exploration-track <new_mechanism|incubation|cross_branch|high_risk|refutation> --config-json <JSON> "
+    "--supporting-stage-a-node <ID> --plan-id <ID> --repeat-reason <R>`\n"
+    "- Batch record reviews (atomic, stdin): `record-review-batch --project-dir <DIR> --local --file - <<'EOF'` "
+    "(JSON array; zero stray files on error, deferred reserve eviction)\n"
+    "- Single review: `record-review --project-dir <DIR> --wave <W> --node-id <ID> --verdict <V> "
+    "--approve-stage-b --fidelity-verified --scores-json <JSON> --rationale <R> --directive <D> "
+    "--park-reason <P> --reopen-trigger <T> --park-priority <N> --pareto-override-reason <R> --reject-graduation-reason <R>`\n"
+    "- Targeted history lookup (read-only): `query --project-dir <DIR> --nodes <A,B> --family <F> --keyword <K> "
+    "--top-stage-e <K> --include-reviews --max-chars <N> --format <text|json>`\n"
+    "- Gates & runtime: `check-stage-b --project-dir <DIR> --node-id <ID>`, `check-stage-e --project-dir <DIR> --node-id <ID> --domains <D>`, "
+    "`check-stage-c --project-dir <DIR> --node-id <ID> --domains <D>`, `reopen-node --project-dir <DIR> --node-id <ID> --rationale <R>`, "
+    "`runtime set --project-dir <DIR> --phase WAITING --wave <W> --active-run-ids <IDS> --active-nodes <NIDS>`, "
+    "`append-journal --project-dir <DIR> --heading <H> --body <B>`"
 )
 
 MINIMIZE_SLICE_HINTS = (
@@ -1267,94 +1289,98 @@ def cmd_verify_eval(args: argparse.Namespace) -> int:
     return 0 if ok else 2
 
 
-def cmd_add_node(args: argparse.Namespace) -> int:
-    bridge = NASBridge(
-        args.project_dir,
-        server=args.server,
-        config_path=args.config,
-        force_local=args.local,
-    )
-    paths = ar_paths(bridge)
-    spec = bridge.read_json(paths["spec"])
-    tree = bridge.read_json(paths["tree"])
+def _apply_add_node_item(
+    bridge: NASBridge,
+    paths: Dict[str, str],
+    spec: Dict[str, Any],
+    tree: Dict[str, Any],
+    rt_wave: int,
+    item: Any,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str]]:
+    """Validate and register one node into an in-memory tree dict (shared by add-node & add-nodes-batch)."""
+    warnings = []  # type: List[str]
     nodes = tree.get("nodes", {})
+    node_id = str(getattr(item, "node_id", "") or "").strip()
+    parent_id = str(getattr(item, "parent_id", "baseline_stage_a") or "")
+    tier = int(getattr(item, "tier", 1))
+    stage = str(getattr(item, "stage", "A") or "A").upper()
+    is_baseline = bool(getattr(item, "is_baseline", False))
+    supporting_stage_a_node = str(getattr(item, "supporting_stage_a_node", "") or "")
+    tier3_reason = str(getattr(item, "tier3_reason", "") or "")
+    method_family = str(getattr(item, "method_family", "") or "").strip()
+    exploration_track = str(getattr(item, "exploration_track", "new_mechanism") or "new_mechanism").strip()
+    config_json = getattr(item, "config_json", "")
+    plan_id = str(getattr(item, "plan_id", "") or "").strip()
+    repeat_reason = str(getattr(item, "repeat_reason", "") or "").strip()
+    coupled_raw = getattr(item, "coupled_components", "")
+    calib = str(getattr(item, "calibration_bracket", "") or "")
 
-    if args.node_id in nodes:
-        print(
-            "ERROR: node_id '{}' already exists.".format(args.node_id),
-            file=sys.stderr,
-        )
-        return 2
+    if not node_id:
+        return None, "ERROR: node_id is required.", warnings
+    if tier not in VALID_TIERS:
+        return None, "ERROR: tier must be in (1, 2, 3), got '{}'.".format(tier), warnings
+    if stage not in VALID_STAGES:
+        return None, "ERROR: stage must be 'A' or 'B', got '{}'.".format(stage), warnings
+    if exploration_track not in planner.TRACKS:
+        return None, "ERROR: exploration_track '{}' invalid.".format(exploration_track), warnings
 
-    if args.parent_id and args.parent_id not in nodes:
-        print(
-            "ERROR: parent_id '{}' does not exist in tree.json.".format(
-                args.parent_id
-            ),
-            file=sys.stderr,
-        )
-        return 2
+    if node_id in nodes:
+        return None, "ERROR: node_id '{}' already exists.".format(node_id), warnings
+    if parent_id and parent_id not in nodes:
+        return None, "ERROR: parent_id '{}' does not exist in tree.json.".format(parent_id), warnings
 
-    # Anti-trick guardrail: block consecutive Tier-3 add-on trick waves unless justified.
-    # (Native hyperparam calibration for a new Tier-1 mechanism lives on the Tier-1 node via --calibration-bracket.)
-    if args.tier == 3 and args.parent_id and not args.tier3_reason:
-        parent = nodes[args.parent_id]
+    if tier == 3 and parent_id and not tier3_reason:
+        parent = nodes[parent_id]
         if parent.get("tier") == 3:
-            print(
+            return (
+                None,
                 "BLOCKED: Consecutive Tier-3 add-on trick wave under '{}'. "
                 "For native LR/WD/temperature calibration of a Tier-1 mechanism, attach --calibration-bracket "
-                "on the Tier-1 node instead; or provide --tier3-reason if fixing baseline fairness.".format(
-                    args.parent_id
-                ),
-                file=sys.stderr,
+                "on the Tier-1 node instead; or provide --tier3-reason if fixing baseline fairness.".format(parent_id),
+                warnings,
             )
-            return 2
 
-    # Code-enforced Stage-A -> Stage-B gate (supports primary gain, slice evidence, OR scaling-slope override)
-    if args.stage == "B":
-        support_ref = args.supporting_stage_a_node or args.parent_id or ""
+    if stage == "B":
+        support_ref = supporting_stage_a_node or parent_id or ""
         passed, report = check_stage_b_gate(
-            bridge,
-            spec,
-            tree,
-            support_ref,
-            allow_baseline=bool(args.is_baseline),
+            bridge, spec, tree, support_ref, allow_baseline=is_baseline
         )
         if not passed:
-            print(json.dumps(report, indent=2, ensure_ascii=False), file=sys.stderr)
-            return 2
+            return None, json.dumps(report, indent=2, ensure_ascii=False), warnings
 
     inherited_revisit = 0
-    if args.parent_id and args.parent_id in nodes:
-        pnode = nodes[args.parent_id]
+    if parent_id and parent_id in nodes:
+        pnode = nodes[parent_id]
         if pnode.get("status") == "revisiting" or int(pnode.get("revisit_count", 0)) >= 1:
             inherited_revisit = max(1, int(pnode.get("revisit_count", 0)))
             if pnode.get("status") == "revisiting":
                 pnode["status"] = "revisited_expanded"
                 pnode["updated_at"] = now_iso()
 
-    coupled = [
-        x.strip() for x in (args.coupled_components or "").split(",") if x.strip()
-    ]
+    if isinstance(coupled_raw, list):
+        coupled = [str(x).strip() for x in coupled_raw if str(x).strip()]
+    else:
+        coupled = [x.strip() for x in str(coupled_raw or "").split(",") if x.strip()]
+
     node = {
-        "node_id": args.node_id,
-        "parent_id": args.parent_id,
-        "title": args.title,
-        "tier": int(args.tier),
-        "stage": args.stage,
-        "is_baseline": bool(args.is_baseline),
-        "supporting_stage_a_node": args.supporting_stage_a_node or "",
+        "node_id": node_id,
+        "parent_id": parent_id,
+        "title": str(getattr(item, "title", "") or ""),
+        "tier": tier,
+        "stage": stage,
+        "is_baseline": is_baseline,
+        "supporting_stage_a_node": supporting_stage_a_node,
         "status": "pending",
-        "hypothesis": args.hypothesis,
-        "bottleneck": args.bottleneck,
-        "expected_signature": args.expected_signature,
-        "falsification": args.falsification,
+        "hypothesis": str(getattr(item, "hypothesis", "") or ""),
+        "bottleneck": str(getattr(item, "bottleneck", "") or ""),
+        "expected_signature": str(getattr(item, "expected_signature", "") or ""),
+        "falsification": str(getattr(item, "falsification", "") or ""),
         "coupled_components": coupled,
-        "calibration_bracket": args.calibration_bracket or "",
-        "tier3_reason": args.tier3_reason or "",
-        "inspiration_card": args.inspiration_card or "",
-        "branch": args.branch or "",
-        "commit": args.commit or "",
+        "calibration_bracket": calib,
+        "tier3_reason": tier3_reason,
+        "inspiration_card": str(getattr(item, "inspiration_card", "") or ""),
+        "branch": str(getattr(item, "branch", "") or ""),
+        "commit": str(getattr(item, "commit", "") or ""),
         "run_ids": [],
         "run_history": [],
         "metrics": {},
@@ -1374,76 +1400,180 @@ def cmd_add_node(args: argparse.Namespace) -> int:
         "strikes": 0,
         "created_at": now_iso(),
         "updated_at": now_iso(),
+        "registered_wave": int(rt_wave or 0) + 1,
     }
-    rt_for_wave = bridge.read_json(paths["runtime"], default={})
-    node["registered_wave"] = int(rt_for_wave.get("wave", 0) or 0) + 1
-    if spec.get("research_mode") == "aggressive" and args.stage == "A":
-        parent = nodes.get(args.parent_id, {})
-        track = args.exploration_track
+    if spec.get("research_mode") == "aggressive" and stage == "A":
+        parent = nodes.get(parent_id, {})
+        track = exploration_track
         root = parent.get("incubation_root")
         if parent.get("critic_verdict") == "INCUBATE" or root or track == "incubation":
-            root = root or args.parent_id
+            root = root or parent_id
             if not root or nodes.get(root, {}).get("is_baseline"):
-                print("Incubation requires a candidate parent", file=sys.stderr)
-                return 2
+                return None, "Incubation requires a candidate parent", warnings
             used = sum(n.get("incubation_root") == root for n in nodes.values())
             inc_limit = int(policy.resolve_scheduling_config(spec).get("incubation_trials", 3))
             if used >= inc_limit:
-                print("Incubation budget exhausted for " + root, file=sys.stderr)
-                return 2
+                return None, "Incubation budget exhausted for " + root, warnings
             node["incubation_root"] = root
             track = "incubation"
-        node.update(research_mode="aggressive", exploration_track=track,
-                    method_family=args.method_family.strip())
-    node["method_family"] = args.method_family.strip()
+        node.update(research_mode="aggressive", exploration_track=track, method_family=method_family)
+    node["method_family"] = method_family
     try:
-        cfg = json.loads(args.config_json or "{}")
+        if isinstance(config_json, dict):
+            cfg = config_json
+        else:
+            cfg = json.loads(config_json or "{}")
         if not isinstance(cfg, dict):
             raise ValueError("expected an experiment configuration object")
-        if args.plan_id:
-            state = bridge.read_json(paths["root"]+"/planning/state.json",default={})
+        if plan_id:
+            state = bridge.read_json(paths["root"] + "/planning/state.json", default={})
             if state.get("contract") != planner.contract_key(spec):
                 raise ValueError("stale plan contract")
-            current = planner.queue_view(state.get("queue",[]),tree,spec,state.get("cap",0))
-            q = next((x for x in current if x["id"]==args.plan_id and x["state"]=="candidate"),None)
-            if (not q or q["stage"]!="A" or node["stage"]!="A"
-                    or (q.get("parent") or "")!=(node["parent_id"] or "")
-                    or q["family"]!=node["method_family"] or (args.config_json and cfg!=q["config"])
-                    or (spec.get("research_mode")=="aggressive" and q["track"]!=node.get("exploration_track"))):
+            current = planner.queue_view(state.get("queue", []), tree, spec, state.get("cap", 0))
+            q = next((x for x in current if x["id"] == plan_id and x["state"] == "candidate"), None)
+            if (
+                not q or q["stage"] != "A" or node["stage"] != "A"
+                or (q.get("parent") or "") != (node["parent_id"] or "")
+                or q["family"] != node["method_family"] or (bool(cfg) and cfg != q["config"])
+                or (spec.get("research_mode") == "aggressive" and q["track"] != node.get("exploration_track"))
+            ):
                 raise ValueError("mismatched plan card")
-            if any(x.get("plan_id")==args.plan_id for x in nodes.values()):
+            if any(x.get("plan_id") == plan_id for x in nodes.values()):
                 raise ValueError("plan already registered")
-            node["plan_id"] = args.plan_id
-            cfg=q["config"]
-        node["experiment_config"]=cfg
-        node["fingerprint"]=planner.node_key(node)
+            node["plan_id"] = plan_id
+            cfg = q["config"]
+        node["experiment_config"] = cfg
+        node["fingerprint"] = planner.node_key(node)
     except (TypeError, ValueError) as exc:
-        print("Invalid plan or config: "+str(exc),file=sys.stderr)
-        return 2
-    same=[k for k,n in nodes.items() if planner.node_key(n)==node["fingerprint"]]
-    if same and not args.repeat_reason.strip():
+        return None, "Invalid plan or config: " + str(exc), warnings
+    same = [k for k, n in nodes.items() if planner.node_key(n) == node["fingerprint"]]
+    if same and not repeat_reason:
         if cfg:
-            print("Duplicate settings for {}. For a replication give --repeat-reason".format(same),file=sys.stderr)
-            return 2
-        print("Possible repeat {}. Compare settings with prior trials.".format(same),file=sys.stderr)
-    node["repeat_reason"]=args.repeat_reason.strip()
-    nodes[args.node_id] = node
+            return None, "Duplicate settings for {}. For a replication give --repeat-reason".format(same), warnings
+        warnings.append("Possible repeat {}. Compare settings with prior trials.".format(same))
+    node["repeat_reason"] = repeat_reason
+    nodes[node_id] = node
+    return (
+        {
+            "added": node_id,
+            "stage": stage,
+            "tier": tier,
+            "coupled_components": coupled,
+            "calibration_bracket": calib,
+        },
+        None,
+        warnings,
+    )
+
+
+def _read_batch_payload(file_arg: str, wrapper_key: str) -> List[Dict[str, Any]]:
+    if file_arg == "-":
+        raw = sys.stdin.read()
+    else:
+        with open(file_arg, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    data = json.loads(raw)
+    if isinstance(data, dict) and wrapper_key in data:
+        data = data[wrapper_key]
+    if not isinstance(data, list) or not data:
+        raise ValueError("Expected a non-empty JSON array (or object with '{}' list).".format(wrapper_key))
+    return data
+
+
+def cmd_add_node(args: argparse.Namespace) -> int:
+    bridge = NASBridge(
+        args.project_dir,
+        server=args.server,
+        config_path=args.config,
+        force_local=args.local,
+    )
+    paths = ar_paths(bridge)
+    spec = bridge.read_json(paths["spec"])
+    tree = bridge.read_json(paths["tree"])
+    rt_for_wave = bridge.read_json(paths["runtime"], default={})
+    result, err, warns = _apply_add_node_item(
+        bridge, paths, spec, tree, int(rt_for_wave.get("wave", 0) or 0), args
+    )
+    for w in warns:
+        print(w, file=sys.stderr)
+    if err is not None:
+        print(err, file=sys.stderr)
+        return 2
     tree["updated_at"] = now_iso()
     bridge.write_json_atomic(paths["tree"], tree)
     render_all_docs(bridge, spec, tree)
-    print(
-        json.dumps(
-            {
-                "added": args.node_id,
-                "stage": args.stage,
-                "tier": args.tier,
-                "coupled_components": coupled,
-                "calibration_bracket": args.calibration_bracket or "",
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_add_nodes_batch(args: argparse.Namespace) -> int:
+    """Two-phase atomic batch node registration (all-or-nothing in-memory validation before single write)."""
+    bridge = NASBridge(
+        args.project_dir,
+        server=args.server,
+        config_path=args.config,
+        force_local=args.local,
     )
+    paths = ar_paths(bridge)
+    try:
+        items = _read_batch_payload(args.file, "nodes")
+    except Exception as exc:
+        print("ERROR reading batch nodes JSON: {}".format(exc), file=sys.stderr)
+        return 2
+    spec = bridge.read_json(paths["spec"])
+    tree = bridge.read_json(paths["tree"])
+    rt_for_wave = bridge.read_json(paths["runtime"], default={})
+    rt_wave = int(rt_for_wave.get("wave", 0) or 0)
+    tree_copy = copy.deepcopy(tree)
+    results = []  # type: List[Dict[str, Any]]
+    errors = []  # type: List[str]
+    all_warns = []  # type: List[str]
+    for idx, raw_item in enumerate(items):
+        if not isinstance(raw_item, dict):
+            errors.append("[item {}] expected JSON object.".format(idx))
+            continue
+        ns = argparse.Namespace(
+            node_id=raw_item.get("node_id", ""),
+            parent_id=raw_item.get("parent_id", "baseline_stage_a"),
+            title=raw_item.get("title", ""),
+            tier=raw_item.get("tier", 1),
+            stage=raw_item.get("stage", "A"),
+            is_baseline=bool(raw_item.get("is_baseline", False)),
+            supporting_stage_a_node=raw_item.get("supporting_stage_a_node", ""),
+            hypothesis=raw_item.get("hypothesis", ""),
+            bottleneck=raw_item.get("bottleneck", ""),
+            expected_signature=raw_item.get("expected_signature", ""),
+            falsification=raw_item.get("falsification", ""),
+            coupled_components=raw_item.get("coupled_components", ""),
+            calibration_bracket=raw_item.get("calibration_bracket", ""),
+            tier3_reason=raw_item.get("tier3_reason", ""),
+            inspiration_card=raw_item.get("inspiration_card", ""),
+            branch=raw_item.get("branch", ""),
+            commit=raw_item.get("commit", ""),
+            method_family=raw_item.get("method_family", ""),
+            exploration_track=raw_item.get("exploration_track", "new_mechanism"),
+            config_json=raw_item.get("config_json", raw_item.get("config", "")),
+            plan_id=raw_item.get("plan_id", ""),
+            repeat_reason=raw_item.get("repeat_reason", ""),
+        )
+        res, err, warns = _apply_add_node_item(bridge, paths, spec, tree_copy, rt_wave, ns)
+        all_warns.extend(warns)
+        if err is not None:
+            errors.append("[item {} {}] {}".format(idx, ns.node_id or "?", err))
+        elif res is not None:
+            results.append(res)
+    if errors:
+        print(
+            "BLOCKED (add-nodes-batch rolled back, 0 bytes written):\n" + "\n".join(errors),
+            file=sys.stderr,
+        )
+        return 2
+    for w in all_warns:
+        print(w, file=sys.stderr)
+    tree_copy["updated_at"] = now_iso()
+    bridge.write_json_atomic(paths["tree"], tree_copy)
+    render_all_docs(bridge, spec, tree_copy)
+    print(json.dumps({"added_count": len(results), "nodes": results}, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -1692,71 +1822,67 @@ def cmd_record_result(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_record_review(args: argparse.Namespace) -> int:
-    bridge = NASBridge(
-        args.project_dir,
-        server=args.server,
-        config_path=args.config,
-        force_local=args.local,
-    )
-    paths = ar_paths(bridge)
-    spec = bridge.read_json(paths["spec"])
-    tree = bridge.read_json(paths["tree"])
+def _apply_review_item(
+    bridge: NASBridge,
+    paths: Dict[str, str],
+    spec: Dict[str, Any],
+    tree: Dict[str, Any],
+    sched_cfg: Dict[str, Any],
+    item: Any,
+    defer_eviction: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate and apply one Critic verdict into an in-memory tree without writing any files yet."""
     nodes = tree.get("nodes", {})
-
-    verdict = args.verdict.upper()
+    node_id = str(getattr(item, "node_id", "") or "").strip()
+    verdict = str(getattr(item, "verdict", "") or "").upper()
     pivot_scope = verdict if verdict in planner.PIVOTS else ""
+    approve_stage_b = bool(getattr(item, "approve_stage_b", False))
     if pivot_scope:
-        if args.approve_stage_b:
-            print("Pivot cannot approve Stage B",file=sys.stderr)
-            return 2
+        if approve_stage_b:
+            return None, "Pivot cannot approve Stage B"
         verdict = "PIVOT"
     if verdict in policy.NEW_VERDICTS:
-        candidate = nodes.get(args.node_id, {})
-        if (spec.get("research_mode") != "aggressive" or args.approve_stage_b
-                or candidate.get("stage") != "A" or candidate.get("is_baseline")
-                or candidate.get("status") not in ("completed","keep","milestone","revisiting")
-                or not (candidate.get("fidelity_verified") or args.fidelity_verified)):
-            print("Blocked exploratory verdict: requires aggressive mode, verified Stage A, no B approval", file=sys.stderr)
-            return 2
+        candidate = nodes.get(node_id, {})
+        if (
+            spec.get("research_mode") != "aggressive"
+            or approve_stage_b
+            or candidate.get("stage") != "A"
+            or candidate.get("is_baseline")
+            or candidate.get("status") not in ("completed", "keep", "milestone", "revisiting")
+            or not (candidate.get("fidelity_verified") or bool(getattr(item, "fidelity_verified", False)))
+        ):
+            return None, "Blocked exploratory verdict: requires aggressive mode, verified Stage A, no B approval"
     if verdict not in VALID_VERDICTS:
-        print(
-            "ERROR: Invalid verdict '{}'. Must be one of {}.".format(
-                verdict, VALID_VERDICTS
-            ),
-            file=sys.stderr,
-        )
-        return 2
+        return None, "ERROR: Invalid verdict '{}'. Must be one of {}.".format(verdict, VALID_VERDICTS)
+    if node_id not in nodes:
+        return None, "ERROR: node_id '{}' not found.".format(node_id)
 
-    if args.node_id not in nodes:
-        print("ERROR: node_id '{}' not found.".format(args.node_id), file=sys.stderr)
-        return 2
-
-    node = nodes[args.node_id]
-
-    # Mandatory Pre-Kill Fidelity Gate for Tier-1 ideas (prevents silent-bug false kills)
-    fidelity_ok = bool(args.fidelity_verified or node.get("fidelity_verified"))
+    node = nodes[node_id]
+    fidelity_ok = bool(getattr(item, "fidelity_verified", False) or node.get("fidelity_verified"))
     if (
         verdict == "KILL"
         and int(node.get("tier", 1)) == 1
         and not node.get("is_baseline")
         and not fidelity_ok
     ):
-        print(
+        return (
+            None,
             "BLOCKED (Pre-Kill Fidelity Gate): Cannot KILL Tier-1 node '{}' without verifying "
             "implementation fidelity (non-zero target gradients, loss scale sanity, toy sanity check, "
             "and full convergence). Issue --verdict DIAGNOSE first, OR pass --fidelity-verified "
-            "once bug-free execution has been confirmed.".format(args.node_id),
-            file=sys.stderr,
+            "once bug-free execution has been confirmed.".format(node_id),
         )
-        return 2
 
-    scores = json.loads(args.scores_json) if args.scores_json else {}
-    sched_cfg = policy.resolve_scheduling_config(spec)
-    wave_num = int(args.wave)
-    pareto_override_reason = (getattr(args, "pareto_override_reason", "") or "").strip()
+    raw_scores = getattr(item, "scores_json", "{}")
+    if isinstance(raw_scores, dict):
+        scores = raw_scores
+    else:
+        scores = json.loads(raw_scores or "{}")
+    wave_num = int(getattr(item, "wave", 0))
+    pareto_override_reason = str(getattr(item, "pareto_override_reason", "") or "").strip()
+    rationale = str(getattr(item, "rationale", "") or "")
+    directive = str(getattr(item, "directive", "") or "")
 
-    # Pareto Protection Gate: do not KILL a non-collapsed node with clear secondary/slice gains
     if verdict == "KILL" and sched_cfg.get("pareto_protection", True) and not pareto_override_reason:
         pp = evaluate_pareto_protection(spec, tree, node)
         if pp["protected"]:
@@ -1772,27 +1898,24 @@ def cmd_record_review(args: argparse.Namespace) -> int:
                 suggested = "INCUBATE (WIP {}/{} open -> grant exploration chance)".format(
                     sched_now["active_focus_count"], sched_now["max_active_focus"]
                 )
-            print(
+            return (
+                None,
                 "BLOCKED (Pareto Protection Gate): Node '{}' shows clear gains ({}) without catastrophic collapse. "
                 "Do NOT permanently KILL it; prefer {} or DIAGNOSE, OR pass --pareto-override-reason if decisive "
                 "refutation proves the gains are spurious/leaked.".format(
-                    args.node_id, ", ".join(pp["reasons"][:4]), suggested
+                    node_id, ", ".join(pp["reasons"][:4]), suggested
                 ),
-                file=sys.stderr,
             )
-            return 2
 
-    # Active Focus WIP Cap (M) Guard: bound concurrent INCUBATE / DEEPEN lineages.
-    # Upgrading an existing focus lineage or graduating a candidate to Stage-B drains exploration rather than adding WIP.
-    if verdict in ("INCUBATE", "DEEPEN") and not getattr(args, "allow_wip_overflow", False):
+    if verdict in ("INCUBATE", "DEEPEN") and not bool(getattr(item, "allow_wip_overflow", False)):
         sched_now = policy.analyze_scheduling_state(tree, spec, wave_num, max_gpus=1, sched_cfg=sched_cfg)
-        lineage_root = node.get("incubation_root") or args.node_id
+        lineage_root = node.get("incubation_root") or node_id
         existing_roots = {x["root"] for x in sched_now["active_focus_lineages"]}
         is_stage_b_graduation = (
             verdict == "DEEPEN"
-            and bool(args.approve_stage_b)
+            and approve_stage_b
             and (
-                args.node_id in set(sched_now.get("graduation_ready_ids") or [])
+                node_id in set(sched_now.get("graduation_ready_ids") or [])
                 or int(sched_now.get("stage_b_slots_remaining", 0) or 0) > 0
             )
         )
@@ -1801,7 +1924,8 @@ def cmd_record_review(args: argparse.Namespace) -> int:
                 "{}({} wait={}w)".format(x["root"], x["verdict"], x["wait_waves"])
                 for x in sched_now["active_focus_lineages"]
             )
-            print(
+            return (
+                None,
                 "BLOCKED (Active Focus WIP Cap M={}): Already running {}/{} active focus lineages [{}]. "
                 "Finish/close/PARK a weaker lineage first, OR PARK '{}' in the Reserve Pool to wait for an open slot "
                 "(pass --allow-wip-overflow ONLY for explicit human override).".format(
@@ -1809,64 +1933,65 @@ def cmd_record_review(args: argparse.Namespace) -> int:
                     sched_now["active_focus_count"],
                     sched_now["max_active_focus"],
                     active_desc,
-                    args.node_id,
+                    node_id,
                 ),
-                file=sys.stderr,
             )
-            return 2
 
-    # Anti-loop Reserve Pool guard: a node reopened from the Reserve Pool (revisit_count >= max_auto_revisits)
-    # MUST receive a terminal/forward verdict (DEEPEN/KILL/etc.), NEVER re-parked infinitely!
     max_revisits = int(sched_cfg.get("max_auto_revisits", 1) or 1)
     if verdict == "PARK" and int(node.get("revisit_count", 0)) >= max_revisits:
-        print(
+        return (
+            None,
             "BLOCKED (Reserve Pool Anti-Loop): Node '{}' was already revisited from the Reserve Pool "
             "(revisit_count={}/{}). Issue a decisive verdict (DEEPEN or KILL) instead of re-parking!".format(
-                args.node_id, node.get("revisit_count", 0), max_revisits
+                node_id, node.get("revisit_count", 0), max_revisits
             ),
-            file=sys.stderr,
         )
-        return 2
 
     node["critic_verdict"] = verdict
     node["pivot_scope"] = pivot_scope
     node["critic_scores"] = scores
-    node["critic_rationale"] = args.rationale
-    node["critic_directive"] = args.directive
-    node["approve_stage_b"] = bool(args.approve_stage_b and verdict == "DEEPEN")
+    node["critic_rationale"] = rationale
+    node["critic_directive"] = directive
+    node["approve_stage_b"] = bool(approve_stage_b and verdict == "DEEPEN")
     if verdict in ("INCUBATE", "DEEPEN"):
         node["approved_wave"] = wave_num
-    reject_grad_reason = (getattr(args, "reject_graduation_reason", "") or "").strip()
+    reject_grad_reason = str(getattr(item, "reject_graduation_reason", "") or "").strip()
     if reject_grad_reason:
         node["graduation_rejected_reason"] = reject_grad_reason
     if pareto_override_reason:
         node["pareto_override_reason"] = pareto_override_reason
     if fidelity_ok:
         node["fidelity_verified"] = True
-    if getattr(args, "slice_evidence", ""):
-        node["slice_evidence"] = args.slice_evidence.strip()
-    if getattr(args, "scaling_evidence", ""):
-        node["scaling_evidence"] = args.scaling_evidence.strip()
-    if getattr(args, "serendipity_note", ""):
+    if str(getattr(item, "slice_evidence", "") or ""):
+        node["slice_evidence"] = str(getattr(item, "slice_evidence")).strip()
+    if str(getattr(item, "scaling_evidence", "") or ""):
+        node["scaling_evidence"] = str(getattr(item, "scaling_evidence")).strip()
+    if str(getattr(item, "serendipity_note", "") or ""):
         node["serendipity_flag"] = True
-        node["serendipity_note"] = args.serendipity_note.strip()
+        node["serendipity_note"] = str(getattr(item, "serendipity_note")).strip()
         node["strikes"] = 0
     if verdict in ("DEEPEN", "REFRAME"):
         node["strikes"] = 0
 
     evicted_from_pool = []  # type: List[str]
+    park_cap = int(
+        getattr(item, "reserve_capacity", None)
+        if getattr(item, "reserve_capacity", None) is not None
+        else sched_cfg.get("reserve_capacity", DEFAULT_RESERVE_CAPACITY)
+    )
     if verdict == "KILL":
         node["status"] = "pruned"
     elif verdict == "PIVOT":
         node["status"] = "pivoted"
     elif verdict == "PARK":
         node["status"] = "parked"
-        node["park_reason"] = (args.park_reason or "positive_mean_trend").strip()
+        node["park_reason"] = (str(getattr(item, "park_reason", "") or "positive_mean_trend")).strip()
         node["reopen_trigger"] = (
-            args.reopen_trigger or "Re-evaluate when active frontier is exhausted or stronger evidence arrives."
+            str(getattr(item, "reopen_trigger", "") or "Re-evaluate when active frontier is exhausted or stronger evidence arrives.")
         ).strip()
-        if args.park_priority is not None:
-            node["park_priority"] = float(args.park_priority)
+        pp_val = getattr(item, "park_priority", None)
+        if pp_val is not None:
+            node["park_priority"] = float(pp_val)
         elif scores:
             vals = [float(v) for v in scores.values() if isinstance(v, (int, float))]
             node["park_priority"] = round(sum(vals) / len(vals), 2) if vals else 3.0
@@ -1876,23 +2001,19 @@ def cmd_record_review(args: argparse.Namespace) -> int:
         node["status"] = "reframe_alert"
     elif verdict == "DEEPEN":
         node.pop("graduation_rejected_reason", None)
-        if args.mark_milestone:
+        if bool(getattr(item, "mark_milestone", False)):
             node["status"] = "milestone"
         elif node.get("status") in ("parked", "revisiting", "evicted_from_reserve") and node.get("metrics"):
             node["status"] = "completed"
     node["updated_at"] = now_iso()
 
-    if verdict == "PARK":
-        cap = (
-            int(args.reserve_capacity)
-            if getattr(args, "reserve_capacity", None) is not None
-            else int(sched_cfg.get("reserve_capacity", DEFAULT_RESERVE_CAPACITY))
-        )
-        evicted_from_pool = enforce_reserve_capacity(tree, capacity=cap, spec=spec)
-    review_rel = "wave-{:03d}-{}-critic.md".format(wave_num, args.node_id)
+    if verdict == "PARK" and not defer_eviction:
+        evicted_from_pool = enforce_reserve_capacity(tree, capacity=park_cap, spec=spec)
+
+    review_rel = "wave-{:03d}-{}-critic.md".format(wave_num, node_id)
     review_path = posixpath.join(paths["reviews"], review_rel)
     if bridge.isfile(review_path):
-        review_rel = review_rel[:-3]+"-"+uuid.uuid4().hex[:12]+".md"
+        review_rel = review_rel[:-3] + "-" + uuid.uuid4().hex[:12] + ".md"
         review_path = posixpath.join(paths["reviews"], review_rel)
     override_line = (
         "- **Pareto Override Reason**: {}\n".format(pareto_override_reason)
@@ -1911,9 +2032,9 @@ def cmd_record_review(args: argparse.Namespace) -> int:
         "## Mandatory Directive for Next Wave\n\n{}\n"
     ).format(
         wave_num,
-        args.node_id,
+        node_id,
         now_iso(),
-        args.node_id,
+        node_id,
         node.get("title", ""),
         node.get("tier", 1),
         node.get("stage", "A"),
@@ -1922,23 +2043,21 @@ def cmd_record_review(args: argparse.Namespace) -> int:
         node.get("fidelity_verified", False),
         json.dumps(scores, ensure_ascii=False),
         override_line,
-        args.rationale,
-        args.directive,
+        rationale,
+        directive,
     )
-    bridge.write_text_atomic(review_path, review_md)
-
     review_entry = {
         "timestamp": now_iso(),
         "wave": wave_num,
         "research_mode": spec.get("research_mode", "conservative"),
-        "node_id": args.node_id,
+        "node_id": node_id,
         "verdict": verdict,
         "pivot_scope": pivot_scope,
         "approve_stage_b": node["approve_stage_b"],
         "fidelity_verified": node.get("fidelity_verified", False),
         "scores": scores,
-        "rationale": args.rationale,
-        "directive": args.directive,
+        "rationale": rationale,
+        "directive": directive,
         "file": review_rel,
     }
     if pareto_override_reason:
@@ -1946,28 +2065,168 @@ def cmd_record_review(args: argparse.Namespace) -> int:
     if reject_grad_reason:
         review_entry["graduation_rejected_reason"] = reject_grad_reason
     tree.setdefault("reviews", []).append(review_entry)
+    return (
+        {
+            "recorded_review": review_path,
+            "review_md": review_md,
+            "node_id": node_id,
+            "verdict": verdict,
+            "approve_stage_b": node["approve_stage_b"],
+            "fidelity_verified": node.get("fidelity_verified", False),
+            "evicted_from_reserve": evicted_from_pool,
+            "park_cap": park_cap,
+            "rationale": rationale,
+        },
+        None,
+    )
+
+
+def cmd_record_review(args: argparse.Namespace) -> int:
+    bridge = NASBridge(
+        args.project_dir,
+        server=args.server,
+        config_path=args.config,
+        force_local=args.local,
+    )
+    paths = ar_paths(bridge)
+    spec = bridge.read_json(paths["spec"])
+    tree = bridge.read_json(paths["tree"])
+    sched_cfg = policy.resolve_scheduling_config(spec)
+    res, err = _apply_review_item(bridge, paths, spec, tree, sched_cfg, args, defer_eviction=False)
+    if err is not None or res is None:
+        print(err or "ERROR: review rejected.", file=sys.stderr)
+        return 2
+    bridge.write_text_atomic(res["recorded_review"], res["review_md"])
     tree["updated_at"] = now_iso()
     bridge.write_json_atomic(paths["tree"], tree)
-
-    # If Critic triggers REFRAME Discovery Alert, flag runtime so daemon pauses for human review
-    if verdict == "REFRAME":
+    if res["verdict"] == "REFRAME":
         rt = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
         rt["phase"] = "REFRAME_ALERT"
-        rt["reframe_node_id"] = args.node_id
-        rt["reframe_rationale"] = args.rationale
+        rt["reframe_node_id"] = res["node_id"]
+        rt["reframe_rationale"] = res["rationale"]
         rt["updated_at"] = now_iso()
         bridge.write_json_atomic(paths["runtime"], rt)
-
     render_all_docs(bridge, spec, tree)
     print(
         json.dumps(
             {
-                "recorded_review": review_path,
-                "node_id": args.node_id,
-                "verdict": verdict,
-                "approve_stage_b": node["approve_stage_b"],
-                "fidelity_verified": node.get("fidelity_verified", False),
-                "evicted_from_reserve": evicted_from_pool,
+                "recorded_review": res["recorded_review"],
+                "node_id": res["node_id"],
+                "verdict": res["verdict"],
+                "approve_stage_b": res["approve_stage_b"],
+                "fidelity_verified": res["fidelity_verified"],
+                "evicted_from_reserve": res["evicted_from_reserve"],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def cmd_record_review_batch(args: argparse.Namespace) -> int:
+    """Two-phase atomic batch Critic review recording (zero stray files on error; deferred reserve eviction)."""
+    bridge = NASBridge(
+        args.project_dir,
+        server=args.server,
+        config_path=args.config,
+        force_local=args.local,
+    )
+    paths = ar_paths(bridge)
+    try:
+        items = _read_batch_payload(args.file, "reviews")
+    except Exception as exc:
+        print("ERROR reading batch reviews JSON: {}".format(exc), file=sys.stderr)
+        return 2
+    spec = bridge.read_json(paths["spec"])
+    tree = bridge.read_json(paths["tree"])
+    sched_cfg = policy.resolve_scheduling_config(spec)
+    tree_copy = copy.deepcopy(tree)
+    pending = []  # type: List[Dict[str, Any]]
+    errors = []  # type: List[str]
+    used_paths = set()
+    any_park = False
+    park_cap = int(sched_cfg.get("reserve_capacity", DEFAULT_RESERVE_CAPACITY))
+    for idx, raw_item in enumerate(items):
+        if not isinstance(raw_item, dict):
+            errors.append("[item {}] expected JSON object.".format(idx))
+            continue
+        ns = argparse.Namespace(
+            wave=raw_item.get("wave", getattr(args, "wave", None)),
+            node_id=raw_item.get("node_id", ""),
+            verdict=raw_item.get("verdict", ""),
+            approve_stage_b=bool(raw_item.get("approve_stage_b", False)),
+            mark_milestone=bool(raw_item.get("mark_milestone", False)),
+            fidelity_verified=bool(raw_item.get("fidelity_verified", False)),
+            slice_evidence=raw_item.get("slice_evidence", ""),
+            scaling_evidence=raw_item.get("scaling_evidence", ""),
+            serendipity_note=raw_item.get("serendipity_note", ""),
+            park_reason=raw_item.get("park_reason", ""),
+            reopen_trigger=raw_item.get("reopen_trigger", ""),
+            park_priority=raw_item.get("park_priority", None),
+            reserve_capacity=raw_item.get("reserve_capacity", None),
+            pareto_override_reason=raw_item.get("pareto_override_reason", ""),
+            reject_graduation_reason=raw_item.get("reject_graduation_reason", ""),
+            allow_wip_overflow=bool(raw_item.get("allow_wip_overflow", False)),
+            scores_json=raw_item.get("scores_json", raw_item.get("scores", {})),
+            rationale=raw_item.get("rationale", ""),
+            directive=raw_item.get("directive", ""),
+        )
+        if ns.wave is None:
+            errors.append("[item {} {}] missing 'wave'.".format(idx, ns.node_id or "?"))
+            continue
+        res, err = _apply_review_item(bridge, paths, spec, tree_copy, sched_cfg, ns, defer_eviction=True)
+        if err is not None or res is None:
+            errors.append("[item {} {}] {}".format(idx, ns.node_id or "?", err or "rejected"))
+            continue
+        # Ensure unique review filename if same node appears twice in one batch
+        if res["recorded_review"] in used_paths:
+            base_p = res["recorded_review"][:-3]
+            new_p = base_p + "-" + uuid.uuid4().hex[:12] + ".md"
+            res["recorded_review"] = new_p
+            tree_copy["reviews"][-1]["file"] = posixpath.basename(new_p)
+        used_paths.add(res["recorded_review"])
+        if res["verdict"] == "PARK":
+            any_park = True
+            park_cap = int(res["park_cap"])
+        pending.append(res)
+    if errors:
+        print(
+            "BLOCKED (record-review-batch rolled back, 0 files written):\n" + "\n".join(errors),
+            file=sys.stderr,
+        )
+        return 2
+    evicted = enforce_reserve_capacity(tree_copy, capacity=park_cap, spec=spec) if any_park else []
+    for res in pending:
+        bridge.write_text_atomic(res["recorded_review"], res["review_md"])
+    tree_copy["updated_at"] = now_iso()
+    bridge.write_json_atomic(paths["tree"], tree_copy)
+    reframes = [r for r in pending if r["verdict"] == "REFRAME"]
+    if reframes:
+        rf = reframes[0]
+        rt = normalize_runtime(bridge.read_json(paths["runtime"], default={}))
+        rt["phase"] = "REFRAME_ALERT"
+        rt["reframe_node_id"] = rf["node_id"]
+        rt["reframe_rationale"] = rf["rationale"]
+        rt["updated_at"] = now_iso()
+        bridge.write_json_atomic(paths["runtime"], rt)
+    render_all_docs(bridge, spec, tree_copy)
+    print(
+        json.dumps(
+            {
+                "recorded_count": len(pending),
+                "reviews": [
+                    {
+                        "recorded_review": r["recorded_review"],
+                        "node_id": r["node_id"],
+                        "verdict": r["verdict"],
+                        "approve_stage_b": r["approve_stage_b"],
+                        "fidelity_verified": r["fidelity_verified"],
+                    }
+                    for r in pending
+                ],
+                "evicted_from_reserve": evicted,
+                "reframe_triggered": bool(reframes),
             },
             indent=2,
             ensure_ascii=False,
@@ -2161,6 +2420,91 @@ def focus_for_wave(tree, runtime, focus_ids, extra_ids=None):
             keep.add(nid)
     keep.update(nodes[k].get("parent_id") for k in list(keep) if k in nodes)
     return keep.intersection(nodes)
+
+
+def format_family_index(
+    tree: Dict[str, Any],
+    spec: Dict[str, Any],
+    max_families: int = 15,
+    priority_ids: Optional[set] = None,
+) -> List[str]:
+    """Render a capped L1 method-family index so 100+ node trees stay searchable without prompt bloat."""
+    nodes = tree.get("nodes") or {}
+    pk = spec.get("primary_metric", "primary_metric")
+    direction = str(spec.get("direction") or "maximize").lower()
+    prio = set(priority_ids or ())
+    groups = {}  # type: Dict[str, List[Dict[str, Any]]]
+    for nid, n in nodes.items():
+        if n.get("is_baseline") or str(n.get("stage") or "A").upper() != "A":
+            continue
+        fam = str(n.get("method_family") or "").strip()
+        if not fam:
+            continue
+        groups.setdefault(fam, []).append(n)
+    if not groups:
+        return []
+
+    def _node_score(n: Dict[str, Any]) -> Tuple[float, float, float]:
+        se = n.get("stage_e") if isinstance(n.get("stage_e"), dict) else {}
+        g = se.get("gains") if isinstance(se.get("gains"), dict) else {}
+        mb = float(g["macro_bacc"]) if _is_finite_number(g.get("macro_bacc")) else -1e9
+        wd = float(g["worst_domain"]) if _is_finite_number(g.get("worst_domain")) else -1e9
+        m = n.get("metrics") or {}
+        pv = m.get(pk, m.get("primary_metric"))
+        pr = float(pv) if _is_finite_number(pv) else -1e9
+        if direction != "maximize" and pr > -1e8:
+            pr = -pr
+        return (mb, wd, pr)
+
+    summaries = []
+    for fam, items in groups.items():
+        items_sorted = sorted(items, key=_node_score, reverse=True)
+        best = items_sorted[0]
+        is_prio = any(str(x.get("node_id") or "") in prio or x.get("serendipity_flag") for x in items)
+        max_w = max(int(x.get("registered_wave") or 0) for x in items)
+        se = best.get("stage_e") if isinstance(best.get("stage_e"), dict) else {}
+        g = se.get("gains") if isinstance(se.get("gains"), dict) else {}
+        if _is_finite_number(g.get("macro_bacc")):
+            met_s = "E dBAcc={:+.2f}%".format(100.0 * float(g["macro_bacc"]))
+            if _is_finite_number(g.get("macro_auroc")):
+                met_s += " dAUC={:+.2f}%".format(100.0 * float(g["macro_auroc"]))
+        else:
+            m = best.get("metrics") or {}
+            pv = m.get(pk, m.get("primary_metric"))
+            met_s = "src={:.4f}".format(float(pv)) if _is_finite_number(pv) else "src=-"
+        note = str(best.get("critic_rationale") or best.get("title") or "").replace("\n", " ").strip()
+        note = re.sub(r"\s+", " ", note)[:52]
+        summaries.append((is_prio, _node_score(best), max_w, fam, len(items), best, met_s, note))
+
+    summaries.sort(key=lambda t: (t[0], t[1], t[2], t[3]), reverse=True)
+    shown = summaries[:max_families]
+    lines = [
+        "",
+        "## L1 Method Family Index ({}/{}, use `query --family <name>` for details)".format(
+            len(shown), len(summaries)
+        ),
+        "| Family | N | Best Node | Verdict/Status | Summary |",
+        "|---|---:|---|---|---|",
+    ]
+    for _, _, _, fam, cnt, best, met_s, note in shown:
+        lines.append(
+            "| `{}` | {} | `{}` | {}/{} | {} — {} |".format(
+                fam[:28],
+                cnt,
+                best.get("node_id"),
+                best.get("critic_verdict") or "-",
+                best.get("status") or "-",
+                met_s,
+                note.replace("|", "/"),
+            )
+        )
+    if len(summaries) > max_families:
+        lines.append(
+            "*(+{} older families omitted; use `research_state.py query --family <name>` to inspect)*".format(
+                len(summaries) - max_families
+            )
+        )
+    return lines
 
 
 def format_summary_text(
@@ -2430,22 +2774,52 @@ def format_summary_text(
                 )
             )
 
+    preserve_full_ids = (
+        set(sched_state.get("starved_p0") or [])
+        | set(sched_state.get("stage_b_pending") or [])
+        | set(sched_state.get("graduation_ready_ids") or [])
+    )
+    lines.extend(format_family_index(tree, spec, max_families=15, priority_ids=preserve_full_ids))
+
     history = tree.get("reviews", [])
-    reviews = history[-5:]
-    if focused:
-        reviews = [r for i,r in enumerate(history) if i >= len(history)-5
-                   or int(r.get("wave") or 0) >= int(runtime.get("wave",0))]
-    if reviews:
+    cur_rt_wave = int(runtime.get("wave", 0) or 0)
+    latest_by_node = {}  # type: Dict[str, Dict[str, Any]]
+    for r in history:
+        rnid = str(r.get("node_id") or "")
+        if rnid:
+            latest_by_node[rnid] = r
+    selected = []  # type: List[Dict[str, Any]]
+    seen_rev = set()
+    tail_start = max(0, len(history) - 5)
+    for i, r in enumerate(history):
+        if i >= tail_start or int(r.get("wave") or 0) >= cur_rt_wave:
+            selected.append(r)
+            seen_rev.add(id(r))
+    # Guarantee actionable pending/starved/graduation directives are NEVER dropped or truncated
+    for pid in sorted(preserve_full_ids):
+        lr = latest_by_node.get(pid)
+        if lr is not None and id(lr) not in seen_rev:
+            selected.append(lr)
+            seen_rev.add(id(lr))
+    selected.sort(key=lambda r: (int(r.get("wave") or 0), str(r.get("timestamp") or "")))
+    if selected:
         lines.append("")
         lines.append("## Recent Critic Directives")
-        for r in reviews:
+        for r in selected:
+            rnid = str(r.get("node_id") or "")
+            raw_dir = str(r.get("directive") or "")
+            keep_full = (int(r.get("wave") or 0) >= cur_rt_wave) or (rnid in preserve_full_ids)
+            if not keep_full and len(raw_dir) > 220:
+                disp_dir = raw_dir[:220] + " ... [full: reviews/{}]".format(r.get("file", ""))
+            else:
+                disp_dir = raw_dir
             lines.append(
                 "- Wave {:03d} `{}` -> **{}** (approve_stage_b={}): {}".format(
                     r.get("wave", 0),
-                    r.get("node_id"),
+                    rnid,
                     r.get("verdict"),
                     r.get("approve_stage_b"),
-                    r.get("directive", ""),
+                    disp_dir,
                 )
             )
 
@@ -2457,8 +2831,8 @@ def format_summary_text(
     return "\n".join(lines)
 
 
-def build_mission_digest(bridge: NASBridge, paths: Dict[str, str], max_chars: int = 1600) -> str:
-    """Build a compact 0-token Mission Charter digest to inline into prompts (avoids full file reads every turn)."""
+def build_mission_digest(bridge: NASBridge, paths: Dict[str, str], max_chars: int = 2400) -> str:
+    """Build a compact 0-token Mission Charter digest preserving core constraints & soft preferences."""
     if not bridge.isfile(paths["mission"]):
         return "(no mission.md found)"
     raw = bridge.read_text(paths["mission"], default="")
@@ -2494,15 +2868,160 @@ def build_mission_digest(bridge: NASBridge, paths: Dict[str, str], max_chars: in
             )
     sections = _extract_markdown_sections(body)
     for label, kws, cap in (
-        ("Problem", ("论文定位", "科学问题", "痛点", "problem"), 420),
-        ("Stage-A/B", ("stage-a", "stage-b", "小规模", "全量", "口径"), 480),
-        ("Boundaries", ("可修改", "边界", "禁区", "boundary", "constraint"), 320),
+        ("Problem", ("论文定位", "科学问题", "痛点", "problem"), 500),
+        ("Stage-A/B", ("stage-a", "stage-b", "小规模", "全量", "口径"), 560),
+        ("Boundaries", ("可修改", "边界", "禁区", "boundary", "constraint"), 560),
     ):
         txt = _find_section_text(sections, kws)
         if txt:
             one_line = re.sub(r"\s+", " ", txt).strip()[:cap]
             chunks.append("- **{}**: {}".format(label, one_line))
     return "\n".join(chunks)[:max_chars]
+
+
+def cmd_query(args: argparse.Namespace) -> int:
+    """Read-only L2 targeted history lookup (replaces ad-hoc cat/rg dumps across full NAS archives)."""
+    bridge = NASBridge(
+        args.project_dir,
+        server=args.server,
+        config_path=args.config,
+        force_local=args.local,
+    )
+    paths = ar_paths(bridge)
+    spec = bridge.read_json(paths["spec"])
+    tree = bridge.read_json(paths["tree"])
+    nodes = tree.get("nodes") or {}
+    reviews = tree.get("reviews") or []
+
+    want_nodes = {x.strip() for x in (args.nodes or "").split(",") if x.strip()}
+    fam_q = (args.family or "").strip().casefold()
+    kw_q = (args.keyword or "").strip().casefold()
+    top_k = int(args.top_stage_e or 0)
+
+    matched_ids = []  # type: List[str]
+    seen_ids = set()
+
+    def _add(nid: str) -> None:
+        if nid in nodes and nid not in seen_ids:
+            matched_ids.append(nid)
+            seen_ids.add(nid)
+
+    if want_nodes:
+        for nid in sorted(want_nodes):
+            _add(nid)
+
+    if top_k > 0:
+        ranked_se = []
+        for nid, n in nodes.items():
+            se = n.get("stage_e") if isinstance(n.get("stage_e"), dict) else {}
+            g = se.get("gains") if isinstance(se.get("gains"), dict) else {}
+            mb = g.get("macro_bacc")
+            if _is_finite_number(mb):
+                ranked_se.append((float(mb), nid))
+        ranked_se.sort(reverse=True)
+        for _, nid in ranked_se[:top_k]:
+            _add(nid)
+
+    if fam_q or kw_q:
+        for nid, n in nodes.items():
+            fam = str(n.get("method_family") or "").casefold()
+            if fam_q and fam_q not in fam:
+                continue
+            if kw_q:
+                blob = " ".join(
+                    str(n.get(k) or "")
+                    for k in ("node_id", "title", "hypothesis", "bottleneck", "critic_rationale", "critic_directive", "method_family")
+                ).casefold()
+                if kw_q not in blob:
+                    continue
+            _add(nid)
+
+    if not (want_nodes or fam_q or kw_q or top_k > 0):
+        # Default compact overview when no filter is supplied
+        for nid in list(nodes.keys())[-10:]:
+            _add(nid)
+
+    latest_rev = {}  # type: Dict[str, Dict[str, Any]]
+    for r in reviews:
+        rnid = str(r.get("node_id") or "")
+        if rnid:
+            latest_rev[rnid] = r
+
+    records = []  # type: List[Dict[str, Any]]
+    pk = spec.get("primary_metric", "primary_metric")
+    for nid in matched_ids:
+        n = nodes[nid]
+        se = n.get("stage_e") if isinstance(n.get("stage_e"), dict) else {}
+        rec = {
+            "node_id": nid,
+            "parent_id": n.get("parent_id"),
+            "stage": n.get("stage"),
+            "status": n.get("status"),
+            "verdict": n.get("critic_verdict"),
+            "method_family": n.get("method_family", ""),
+            "title": n.get("title", ""),
+            "primary_metric": (n.get("metrics") or {}).get(pk, (n.get("metrics") or {}).get("primary_metric")),
+            "stage_e_gains": se.get("gains", {}) if se else {},
+            "stage_e_signals": se.get("signals", []) if se else [],
+            "fidelity_verified": bool(n.get("fidelity_verified", False)),
+            "hypothesis": str(n.get("hypothesis") or "")[:300],
+        }
+        if args.include_reviews and nid in latest_rev:
+            lr = latest_rev[nid]
+            rec["latest_review"] = {
+                "wave": lr.get("wave"),
+                "verdict": lr.get("verdict"),
+                "file": lr.get("file"),
+                "rationale": str(lr.get("rationale") or "")[:400],
+                "directive": str(lr.get("directive") or "")[:500],
+            }
+        records.append(rec)
+
+    max_chars = max(400, int(args.max_chars or 3600))
+    if args.format == "json":
+        out_s = json.dumps({"matched": len(records), "nodes": records}, indent=2, ensure_ascii=False)
+        print(out_s[:max_chars])
+        return 0
+
+    lines = ["=== Query Results (matched={}) ===".format(len(records))]
+    for rec in records:
+        se_s = ""
+        if rec["stage_e_gains"]:
+            g = rec["stage_e_gains"]
+            se_s = " | E dBAcc={:+.2f}% dAUC={:+.2f}% dWorst={:+.2f}% sigs={}".format(
+                100.0 * float(g.get("macro_bacc", 0.0) or 0.0),
+                100.0 * float(g.get("macro_auroc", 0.0) or 0.0),
+                100.0 * float(g.get("worst_domain", 0.0) or 0.0),
+                rec["stage_e_signals"],
+            )
+        lines.append(
+            "- `{}` (fam=`{}`, parent=`{}`, {}/{}, fid={}): {} | {}={}{}".format(
+                rec["node_id"],
+                rec["method_family"] or "-",
+                rec["parent_id"] or "-",
+                rec["verdict"] or "-",
+                rec["status"] or "-",
+                rec["fidelity_verified"],
+                rec["title"],
+                pk,
+                rec["primary_metric"],
+                se_s,
+            )
+        )
+        if rec["hypothesis"]:
+            lines.append("  hyp: {}".format(rec["hypothesis"]))
+        if "latest_review" in rec:
+            lr = rec["latest_review"]
+            lines.append(
+                "  rev W{} ({}) [reviews/{}]: {} | dir={}".format(
+                    lr["wave"], lr["verdict"], lr["file"], lr["rationale"], lr["directive"]
+                )
+            )
+    text_out = "\n".join(lines)
+    if len(text_out) > max_chars:
+        text_out = text_out[: max_chars - 32] + "\n... [truncated; raise --max-chars]"
+    print(text_out)
+    return 0
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
@@ -4136,6 +4655,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev.add_argument("--rationale", required=True)
     sp_rev.add_argument("--directive", required=True)
     sp_rev.set_defaults(func=cmd_record_review)
+
+    sp_add_b = sub.add_parser("add-nodes-batch", help="Atomically pre-register multiple nodes from JSON file or stdin ('-')")
+    add_common(sp_add_b)
+    sp_add_b.add_argument("--file", required=True, help="JSON file path or '-' for stdin")
+    sp_add_b.set_defaults(func=cmd_add_nodes_batch)
+
+    sp_rev_b = sub.add_parser("record-review-batch", help="Atomically record multiple Critic reviews from JSON file or stdin ('-')")
+    add_common(sp_rev_b)
+    sp_rev_b.add_argument("--file", required=True, help="JSON file path or '-' for stdin")
+    sp_rev_b.add_argument("--wave", type=int, default=None, help="Default wave number if omitted per item")
+    sp_rev_b.set_defaults(func=cmd_record_review_batch)
+
+    sp_q = sub.add_parser("query", help="Read-only targeted L2 history lookup across tree.json & reviews")
+    add_common(sp_q)
+    sp_q.add_argument("--nodes", default="", help="Comma-separated node IDs")
+    sp_q.add_argument("--family", default="", help="Method family filter (case-insensitive substring)")
+    sp_q.add_argument("--keyword", default="", help="Keyword filter across title/hypothesis/rationale/directive")
+    sp_q.add_argument("--top-stage-e", type=int, default=0, help="Include top K nodes by Stage-E macro_bacc")
+    sp_q.add_argument("--include-reviews", action="store_true", help="Attach latest review rationale/directive snippets")
+    sp_q.add_argument("--max-chars", type=int, default=3600, help="Output char cap (default: 3600)")
+    sp_q.add_argument("--format", choices=["text", "json"], default="text")
+    sp_q.set_defaults(func=cmd_query)
 
     sp_reopen = sub.add_parser("reopen-node", help="Reopen a parked candidate from the Reserve Pool (max 1 revisit)")
     add_common(sp_reopen)

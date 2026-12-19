@@ -8,7 +8,7 @@ import time
 
 SESSION = re.compile(r"(?im)^session id: ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\s*$")
 MAX_TURNS = 3
-MAX_AGE = 20 * 60
+MAX_AGE = 28 * 60
 
 
 def session_file(sid, repo, home):

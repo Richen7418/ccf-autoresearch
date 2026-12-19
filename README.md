@@ -1,4 +1,4 @@
-# ccf-autoresearch (`v1.1.2`)
+# ccf-autoresearch (`v1.1.3`)
 
 **CCF-A 顶会级自主科研迭代 Skill（CV / Multimodal / ML Algorithms）**  
 *An event-driven, zero-token-wait autonomous research & HITL workbench skill for Codex CLI targeting CCF-A venues (CVPR, ICCV, ECCV, NeurIPS, ICML, ICLR, AAAI, TPAMI, ACM MM).*
@@ -18,6 +18,12 @@
   - **不人为截断 Epoch**：通过缩小问题宽度做 Stage-A，并监测常规延迟提升与静默预顿悟（Silent Pre-Grokking）信号，优先 `EXTEND` 而非误杀。
   - **Tier-1 原生超参校准 vs. 禁止无原则堆 Trick**，支持协同机制对 `(A+B)`、Pre-Kill Fidelity 保真门禁、Per-Slice Champions 跨分支综合、Serendipity 意外发现保护（`REFRAME`）。
 - **双研究模式与预算治理（`conservative` / `aggressive` + `policies/`）**：每次启动新项目显式确认**保守模式**（经典 7 路裁决 + 严格逐级晋升）或**激进模式**（增设 Stage-E 低成本冻结快筛、`EXPLORE`/`INCUBATE` 与一次性 Stage-C 独立确认域）；配套 L0/L1/L2 分级规划器（`scripts/research_planner.py`）与同角色有界会话复用（`--role-context`，`scripts/role_context.py`）。
+- **无损省 Token、分级记忆与原子批量 CLI（`v1.1.3` 新增）**：
+  - **0-Token 审计表 + 缓存 `CLI_CHEAT_SHEET` + `mission.md` 变更检测**：消除回合内重复 `cat SKILL.md` / `references/*.md` / `scripts/*.py` 的开销，每波直出 0-Token Markdown 审计表（`ΔBase / ΔParent`、次指标、Stage-E、保真状态）；`mission.md` SHA256 变更时自动触发单波重读提醒；
+  - **L1/L2 分级记忆与无损指令保留**：摘要内置 L1 方法家族索引（上限 15 个家族 + 溢出指针）与只读 L2 `research_state.py query` 检索（`--nodes`/`--family`/`--keyword`/`--top-stage-e`/`--include-reviews`），当前波与 `starved_p0` / `stage_b_pending` / `graduation_ready` 关键指令 100% 原文保留；
+  - **保守 `critic_light` 路由与稳定会话复用**：仅对 `<2` 信号、负 `macro_bacc` 且无新前沿/毕业/意外发现/Stage-B 的常规筛查走轻量 `critic_light`；`role_context` 调整为 `28 min` TTL 并稳定 `contract_key`（纳入 `stage_b_suites`/`stage_c_blind_suites`/`scheduling`）；
+  - **`starved_p0` 精准 L0 放行**：已有可执行 `critic_directive` 时保留 L0 执行而不误触发 L2（请求 `[NEW_IDEA]` 与四项文献调研 L2 保证完整不变）；
+  - **两阶段原子批量写入 CLI**：新增 `add-nodes-batch --file -` 与 `record-review-batch --file -`，内存深拷贝校验回滚（出错零残留 `reviews/*.md`）、延迟单次候选池淘汰，混合 `REFRAME` 保留同批评审并置位 `REFRAME_ALERT`；同等高并发负载预计净省 **~35%–55%** Token 且不牺牲探索深度。
 - **候选毕业晋升门禁与多表论文验收套件体检（`v1.1.2` 新增）**：
   - **为什么升级**：在长期探索中，成熟且跨域显著领先的 `INCUBATE` 谱系容易因缺乏毕业通道而永久卡死在 Stage-A、同时任务书漏配跨基准/消融表或与“禁读外部项目”条款冲突会导致论文主表无人执行，且候选池仅按源域淘汰会误踢跨域冠军。
   - **毕业门禁（`graduation_policy`）**：默认 `graduation_min_signals=2`、`graduation_require_nonnegative_primary=true`、`max_stage_b_per_lineage=1`、`max_stage_b_candidates=4`，成熟前沿谱系自动上浮 `graduation_ready`，强制 Critic 裁决 `DEEPEN --approve-stage-b` 或 `--reject-graduation-reason`；
@@ -88,6 +94,7 @@ ccf-autoresearch/
 │   ├── test_role_context.py          # 四档推理路由、焦点摘要与同角色上下文轮换单测
 │   ├── test_scheduling_governance.py # WIP 上限/过渡期、P0 老化、Pareto 保护与确认表单测
 │   ├── test_graduation_and_suites.py # 毕业晋升门禁、多表校验、Stage-E Pareto 驱逐与 Stage-B 路由单测
+│   ├── test_token_efficiency_and_batch.py # CLI 速查表校验、原子批量回滚、L1/L2 记忆、L0 放行与 critic_light 路由单测
 │   └── test_web_ui_hitl.py           # Web UI 鉴权、HITL 闭环与批量翻译缓存单测
 └── examples/
     └── cluster.example.json          # GPU 集群与 NAS 配置示例（无隐私信息）
@@ -231,6 +238,23 @@ python3 ~/.codex/skills/ccf-autoresearch/scripts/web_ui.py --projects-root /mnt/
 ---
 
 ## 更新日志 / Changelog
+
+### `v1.1.3`
+- **更新原因**：在不削弱探索深度、毕业门禁、文献调研频率与审计严格度的前提下，消除高频自治循环中的重复读取文档、过度唤醒重型 Critic/L2、冗余碎片化 CLI 写入及会话键抖动等工程级 Token 浪费（同等高并发负载预计净省 **~35%–45% 保守 / ~45%–55% 典型** Token）。
+- **0-Token 审计表、缓存速查表与任务书变更通知（`research_daemon.py`, `research_state.py`, `research_policy.py`）**：
+  - 新增 `build_zero_token_audit_table()` 每波自动输出结构化 Markdown 指标对比表，配合经 `build_parser()` 自动校验的 `CLI_CHEAT_SHEET` 缓存前缀，常规回合不再反复 `cat SKILL.md` / `references/*.md` / `scripts/*.py`；
+  - 新增 `last_mission_sha256` 任务书变更检测，仅在 `mission.md` 实际改动时发出 `[MISSION_CHARTER_UPDATED]` 单波重读提示；`build_mission_digest()` 扩展至 `max_chars=2400`。
+- **L1/L2 分级记忆与无损关键指令保留（`research_state.py`）**：
+  - 摘要内置 L1 方法家族索引（上限 15 个家族 + 溢出提示），新增只读 L2 查询子命令 `query`（`--nodes` / `--family` / `--keyword` / `--top-stage-e` / `--include-reviews` / `--max-chars` / `--format`）；
+  - 当前波与 `starved_p0`、`stage_b_pending`、`graduation_ready` 节点的 Critic 指令 100% 原文保留，仅对已过期的旧波次折叠为 220 字符 + `reviews/*.md` 指针。
+- **保守 `critic_light` 路由、`starved_p0` 精准 L0 放行与稳定会话复用（`reasoning_profiles.py`, `research_planner.py`, `role_context.py`）**：
+  - `choose_critic_stage(..., spec=spec)` 仅将 `<2` 信号、负 `macro_bacc` 且无新前沿/毕业候选/意外发现/Stage-B 的常规筛查交由 `critic_light` 复核；
+  - `starved_p0` 在已存在可执行 `critic_directive` 时保持 L0 直接执行（若指令含 `[NEW_IDEA]` 仍唤醒 L2；四项文献调研 L2 保证完全保留）；
+  - `role_context.MAX_AGE` 设为 `28 * 60` 秒（配合既有命中率轮换守卫避免过期全量重算），`planner.contract_key(spec)` 纳入 `stage_b_suites`、`stage_c_blind_suites` 与 `scheduling` 以消除无效缓存失效。
+- **两阶段原子批量状态写入 CLI（`research_state.py`）**：
+  - 新增 `add-nodes-batch --file -` 与 `record-review-batch --file -`，共用单节点校验逻辑并采用内存深拷贝两阶段提交：任一项违背孵化上限、批内指纹去重或 Pre-Kill Fidelity 门禁时整批零副作用回滚（不残留任何 `reviews/*.md`）；
+  - 批末单次执行 `enforce_reserve_capacity`（避免同批提拔节点被误踢），混合 `REFRAME` 批次保留全部同批评审并统一置位 `REFRAME_ALERT`。
+- **同步文档与回归测试**：更新 `SKILL.md`、`references/planning.md`、`references/gatekeeper-critic.md`，新增 `tests/test_token_efficiency_and_batch.py`（6 项单测）。
 
 ### `v1.1.2`
 - **更新原因**：解决长期自主科研中「已发现高潜力候选但永远停留在 Stage-A、迟迟不跑论文主表/消融表/跨基准表」的结构性缺口，并防止候选池驱逐逻辑误踢跨域前沿节点。

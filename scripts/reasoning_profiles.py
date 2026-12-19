@@ -99,7 +99,7 @@ def clamp_effort_to_ceiling(effort, ceiling):
     return effort
 
 
-def choose_critic_stage(tree, ingested_node_ids, completed_runs, graduation_ready=None):
+def choose_critic_stage(tree, ingested_node_ids, completed_runs, graduation_ready=None, spec=None):
     """Route trivial/obvious waves to `critic_light` so Max/XHigh is reserved for high-stakes scientific verdicts."""
     if graduation_ready:
         return "critic"
@@ -136,6 +136,64 @@ def choose_critic_stage(tree, ingested_node_ids, completed_runs, graduation_read
         and not any(n.get("stage") == "B" for n in focus_nodes)
     ):
         return "critic_light"
+
+    # Conservative Stage-E routine screening fast-path:
+    # ONLY when ALL focus nodes are Stage-A non-baseline with Stage-E screens having < 2 signals,
+    # strictly negative macro_bacc, no serendipity, no Stage-B, and NONE beating any prior Stage-E leader.
+    if spec and spec.get("research_mode") == "aggressive":
+        if any(n.get("serendipity_flag") or str(n.get("stage") or "A").upper() == "B" for n in focus_nodes):
+            return "critic"
+        focus_id_set = {str(n.get("node_id") or "") for n in focus_nodes}
+        prior_best = {}
+        for axis in ("macro_bacc", "macro_auroc", "worst_domain"):
+            vals = []
+            for oid, on in nodes.items():
+                if oid in focus_id_set:
+                    continue
+                ose = on.get("stage_e") if isinstance(on.get("stage_e"), dict) else {}
+                og = ose.get("gains") if isinstance(ose.get("gains"), dict) else {}
+                ov = og.get(axis)
+                if isinstance(ov, (int, float)) and not isinstance(ov, bool):
+                    vals.append(float(ov))
+            prior_best[axis] = max(vals) if vals else 0.0
+
+        pk = spec.get("primary_metric", "primary_metric")
+        direction = str(spec.get("direction") or "maximize").lower()
+        min_gain = float(spec.get("stage_a_min_gain", 0.0) or 0.0)
+        base_node = nodes.get("baseline_stage_a") or nodes.get("baseline") or {}
+        base_v = (base_node.get("metrics") or {}).get(pk, (base_node.get("metrics") or {}).get("primary_metric"))
+
+        all_routine_neg_screen = True
+        for n in focus_nodes:
+            se = n.get("stage_e") if isinstance(n.get("stage_e"), dict) else None
+            if not se or not isinstance(se.get("gains"), dict):
+                all_routine_neg_screen = False
+                break
+            sigs = list(se.get("signals") or [])
+            gains = se["gains"]
+            mb = gains.get("macro_bacc")
+            if len(sigs) >= 2 or not isinstance(mb, (int, float)) or isinstance(mb, bool) or float(mb) >= 0.0:
+                all_routine_neg_screen = False
+                break
+            if any(
+                isinstance(gains.get(ax), (int, float))
+                and not isinstance(gains.get(ax), bool)
+                and float(gains.get(ax)) > prior_best[ax]
+                for ax in ("macro_bacc", "macro_auroc", "worst_domain")
+            ):
+                all_routine_neg_screen = False
+                break
+            nv = (n.get("metrics") or {}).get(pk, (n.get("metrics") or {}).get("primary_metric"))
+            if (
+                isinstance(nv, (int, float)) and not isinstance(nv, bool)
+                and isinstance(base_v, (int, float)) and not isinstance(base_v, bool)
+            ):
+                imp = (float(nv) - float(base_v)) if direction == "maximize" else (float(base_v) - float(nv))
+                if imp >= min_gain and int(n.get("tier", 1)) == 1:
+                    all_routine_neg_screen = False
+                    break
+        if all_routine_neg_screen:
+            return "critic_light"
 
     return "critic"
 
@@ -223,6 +281,7 @@ def advisory_prompt(
         ),
         "strategy": (
             "UNIFIED STRATEGY + CORE IDEA + EXPERIMENT SPEC TURN (replaces separate explore/idea/design turns).\n"
+            "Do NOT cat SKILL.md, references/*.md, or scripts/*.py; use `research_state.py query` for targeted history lookup.\n"
             + reserve_clause
             + "\n1. Cross-Domain Mining & Problem-Focused Novelty (read `{skill_dir}/references/literature-crossdomain.md` "
             "and `{skill_dir}/references/exploration-ccfa.md` only as needed): run "

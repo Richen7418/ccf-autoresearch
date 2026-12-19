@@ -70,6 +70,7 @@ from nas_bridge import (  # noqa: E402
 )
 import research_policy as policy
 from research_state import (  # noqa: E402
+    CLI_CHEAT_SHEET,
     apply_result_to_tree,
     ar_paths,
     auto_record_baseline_review,
@@ -442,6 +443,80 @@ def _detect_bridge_nas_root(project_dir: str, known_nas_roots: List[str]) -> str
     return ""
 
 
+def build_zero_token_audit_table(
+    tree: Dict[str, Any],
+    spec: Dict[str, Any],
+    node_ids: List[str],
+) -> str:
+    """Build a compact 0-token Markdown audit table (ΔBase / ΔParent / secondary / Stage-E / fidelity)."""
+    nodes = tree.get("nodes") or {}
+    pk = spec.get("primary_metric", "primary_metric")
+    direction = str(spec.get("direction") or "maximize").lower()
+    sec_keys = list(spec.get("secondary_metrics") or [])[:4]
+    base_node = nodes.get("baseline_stage_a") or nodes.get("baseline") or {}
+    base_v = (base_node.get("metrics") or {}).get(pk, (base_node.get("metrics") or {}).get("primary_metric"))
+
+    def _num(x: Any) -> bool:
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+    def _delta(cv: Any, rv: Any) -> str:
+        if not (_num(cv) and _num(rv)):
+            return "-"
+        d = (float(cv) - float(rv)) if direction == "maximize" else (float(rv) - float(cv))
+        return "{:+.4f}".format(d)
+
+    rows = [
+        "#### 0-Token Audit Table",
+        "| Node | Parent | {} (ΔBase / ΔParent) | Secondary | Stage-E (dBAcc / dAUC / dWorst / sigs) | Fid | Flags |".format(pk),
+        "|---|---|---|---|---|---|---|",
+    ]
+    count = 0
+    for nid in node_ids:
+        n = nodes.get(nid)
+        if not n:
+            continue
+        m = n.get("metrics") or {}
+        pv = m.get(pk, m.get("primary_metric"))
+        pid = n.get("parent_id") or "-"
+        pm = (nodes.get(pid) or {}).get("metrics") or {}
+        par_v = pm.get(pk, pm.get("primary_metric"))
+        p_disp = "{:.4f} ({}/{})".format(float(pv), _delta(pv, base_v), _delta(pv, par_v)) if _num(pv) else "-"
+        sec_parts = []
+        for sk in sec_keys:
+            sv = m.get(sk, (n.get("slice_metrics") or {}).get(sk))
+            if _num(sv):
+                sec_parts.append("{}={:.3f}".format(sk, float(sv)))
+        se = n.get("stage_e") if isinstance(n.get("stage_e"), dict) else {}
+        if se and isinstance(se.get("gains"), dict):
+            g = se["gains"]
+            mb = "{:+.2f}%".format(100.0 * float(g["macro_bacc"])) if _num(g.get("macro_bacc")) else "-"
+            ma = "{:+.2f}%".format(100.0 * float(g["macro_auroc"])) if _num(g.get("macro_auroc")) else "-"
+            wd = "{:+.2f}%".format(100.0 * float(g["worst_domain"])) if _num(g.get("worst_domain")) else "-"
+            se_disp = "{} / {} / {} / {}".format(mb, ma, wd, se.get("signals") or [])
+        else:
+            se_disp = "-"
+        flags = []
+        if n.get("unconverged_or_grokking_flag"):
+            flags.append("GROK")
+        if n.get("serendipity_flag"):
+            flags.append("SEREND")
+        if str(n.get("status") or "") == "crash":
+            flags.append("CRASH")
+        rows.append(
+            "| `{}` | `{}` | {} | {} | {} | {} | {} |".format(
+                nid,
+                pid,
+                p_disp,
+                ", ".join(sec_parts) or "-",
+                se_disp,
+                "Y" if n.get("fidelity_verified") else "N",
+                ",".join(flags) or "-",
+            )
+        )
+        count += 1
+    return "\n".join(rows) if count else ""
+
+
 def auto_ingest_completed_runs(
     bridge: NASBridge,
     paths: Dict[str, str],
@@ -625,7 +700,11 @@ def auto_ingest_completed_runs(
     if any_updated and not args.dry_run:
         render_all_docs(bridge, spec, tree)
 
-    return ingested_ids, "\n".join(evidence_lines)[:4800], has_unmatched
+    audit_tbl = build_zero_token_audit_table(tree, spec, ingested_ids)
+    packet = "\n".join(evidence_lines)[:4800]
+    if audit_tbl:
+        packet = audit_tbl + "\n\n" + packet
+    return ingested_ids, packet, has_unmatched
 
 
 def fetch_idle_gpu_snapshot(rgo_script: str, args: argparse.Namespace) -> str:
@@ -723,10 +802,10 @@ def build_critic_prompt(
     body = (
         "You are the INDEPENDENT CCF-A AREA CHAIR CRITIC for Wave {wave:03d}.{light_note}\n"
         "You have ZERO sunk-cost attachment to previous code edits. Do NOT edit repo code and do NOT dispatch GPU jobs.\n"
-        "**TOKEN-SAVING RULE**: Focused state, eval SHA256 verification, and auto-ingested NAS metrics/diagnostics are "
-        "already pre-fetched at 0 tokens below. Do NOT re-run `summary` or `verify-eval`, do NOT call `record-result` "
-        "for nodes marked `[AUTO-INGESTED]`, and do NOT re-read `SKILL.md`/`exploration-ccfa.md`. Only open raw files "
-        "or `{skill}/references/gatekeeper-critic.md` if an anomaly/unmatched run requires deeper inspection.\n\n"
+        "**TOKEN-SAVING RULE**: Focused state, 0-token audit table, eval SHA256 verification, and auto-ingested NAS metrics/diagnostics are "
+        "already pre-fetched below. Do NOT `cat` `SKILL.md`, `references/*.md`, or `scripts/*.py` source files, do NOT re-run `summary` or `verify-eval`, "
+        "and do NOT call `record-result` for nodes marked `[AUTO-INGESTED]`. Use `research_state.py query --nodes/--family/--keyword/--top-stage-e` "
+        "for targeted history lookup instead of dumping full archives.\n\n"
         "### 0-Token Pre-Verified Eval Locks\n{eval_status}\n\n"
         "### Inlined Mission Digest (full file: `{proj}/.autoresearch/mission.md`)\n{mission_digest}\n\n"
         "### Inlined NAS Tree, Per-Slice Champions & Reserve Pool Summary\n{summary_text}\n\n"
@@ -749,8 +828,9 @@ def build_critic_prompt(
         "   - **Reserve Pool (`PARK`)**: Promising overflow or local highlight -> `PARK` with `--park-reason` & `--reopen-trigger` "
         "(capacity `{res_cap}`, max {max_rev} auto revisit; NEVER re-park revisited nodes).\n"
         "   - **Problem-Focused Novelty**: Judge novelty primarily by whether the target problem/bottleneck is solved.\n"
-        "3. Record binding verdict(s) (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`) via:\n"
-        "   `python3 {state_script} record-review {state_flags} --wave {wave} --node-id <id> --verdict <V> ...`\n"
+        "3. Record binding verdict(s) (`DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`) via "
+        "`record-review-batch {state_flags} --file - <<'EOF'` when reviewing >= 2 nodes (atomic, zero stray files on error, deferred eviction!), "
+        "OR single `python3 {state_script} record-review {state_flags} --wave {wave} --node-id <id> --verdict <V> ...`\n"
         "   (pass `--slice-evidence`, `--scaling-evidence`, or `--serendipity-note` directly on `record-review` when authorizing Stage-B Paths B/C or Serendipity!).\n"
         "   **IMPORTANT**: Write all human-facing prose (`--rationale`, `--directive` prose, `--reopen-trigger`, "
         "`--slice-evidence`, `--scaling-evidence`, `--serendipity-note`, and journal notes) in Simplified Chinese "
@@ -942,9 +1022,9 @@ def build_builder_prompt(
         "You are the CCF-A RESEARCHER & BUILDER executing Wave {wave:03d}.\n"
         "ALL code/data/outputs MUST stay 100% on NAS (`{proj}` / `{repo}`). NEVER write project files to Mac. {edit_guidance}\n"
         "**HARD GPU QUOTA**: Total concurrent GPUs across ALL active jobs <= `{max_gpus}` (daemon enforces post-turn kill-switch).\n"
-        "**TOKEN-SAVING RULE**: Mission digest, NAS tree summary, latest Critic directive, eval status, and idle GPUs "
-        "are already inlined below at 0 tokens. Do NOT waste turns re-reading `SKILL.md` or `exploration-ccfa.md` or "
-        "re-running `summary`/`verify-eval` (the daemon deterministically runs SHA256 `verify-eval` post-turn).\n\n"
+        "**TOKEN-SAVING RULE**: Mission digest, CLI cheat sheet, NAS tree summary, latest Critic directive, eval status, and idle GPUs "
+        "are already inlined below. Do NOT `cat` `SKILL.md`, `references/*.md`, or `scripts/*.py` source files, and do NOT re-run `summary`/`verify-eval`. "
+        "Use `research_state.py query` for targeted history lookup. Keep execution to 3 clean phases: (1) `add-nodes-batch --file -` -> (2) edit/sanity-test -> (3) `probe + dispatch + runtime set`.\n\n"
         "### Eval Locks: {eval_status}\n"
         "### Inlined Mission Digest (full file: `{proj}/.autoresearch/mission.md`)\n{mission_digest}\n\n"
         "### Inlined NAS State & Latest Critic Directives\n{summary_text}\n"
@@ -966,7 +1046,8 @@ def build_builder_prompt(
         "and include a paired `baseline_stage_b` (`--stage B --is-baseline`) if not yet recorded. "
         "Execute ALL authorized `stage_b_suites` with frozen method parameters (strictly read-only; NEVER feed Stage-B results back into tuning/selection). "
         "NEVER access or run `stage_c_blind_suites` until `check-stage-c` passes with user-confirmed `confirmation.json`.\n"
-        "- Pre-register every new node via `python3 {state_script} add-node {state_flags} ...` (supports "
+        "- Pre-register new node(s) atomically via `python3 {state_script} add-nodes-batch {state_flags} --file - <<'EOF'` (for >= 2 nodes) "
+        "or single `python3 {state_script} add-node {state_flags} ...` (supports "
         "`--coupled-components` for co-dependent `(A+B)` and `--calibration-bracket` for native Tier-1 calibration; "
         "set `job_id` in `jobs.json` equal to `node_id` so 0-token auto-ingest matches results cleanly!). "
         "Write all human-facing fields (`--title`, `--hypothesis`, `--bottleneck`, `--expected-signature`, "
@@ -2199,12 +2280,14 @@ def _main_core(emit_ref: List[Any]) -> int:
             # Move constant material ahead of wave-specific inputs. Do not repeat the digest.
             digest = build_mission_digest(bridge, paths)
             if digest and digest in prompt:
-                prefix = "Shared project charter digest (current contract)\n" + digest + "\n\n"
+                prefix = "Shared project charter digest (current contract)\n" + digest + "\n\n" + CLI_CHEAT_SHEET + "\n\n"
                 prompt = prompt.replace(digest, "(see shared project charter above)", 1)
+            else:
+                prefix = CLI_CHEAT_SHEET + "\n\n"
             if role_contexts and role in ("builder", "strategy"):
                 contract = (bridge.sha256_file(paths["mission"]), args.profile,
                             format_human_directives_block(bridge, paths),
-                            bridge.sha256_file(paths["spec"]))
+                            planner.contract_key(spec))
                 context = (role_contexts, role, number, contract)
 
         if research_mode == "aggressive" and stage != "debug" and not args.final_review_only:
@@ -2729,6 +2812,16 @@ def _main_core(emit_ref: List[Any]) -> int:
         completed_runs = list(runtime.get("completed_wave_runs", []))
         active_node_ids = list(runtime.get("active_node_ids", []))
         mission_digest = build_mission_digest(bridge, paths)
+        current_mission_sha = bridge.sha256_file(paths["mission"]) if bridge.isfile(paths["mission"]) else ""
+        prev_mission_sha = str(runtime.get("last_mission_sha256") or "")
+        if prev_mission_sha and current_mission_sha and prev_mission_sha != current_mission_sha:
+            mission_digest = (
+                "[MISSION_CHARTER_UPDATED]: mission.md changed since the previous wave "
+                "({} -> {}). Read the updated section(s) of mission.md before acting.\n".format(
+                    prev_mission_sha[:10], current_mission_sha[:10]
+                )
+                + mission_digest
+            )
         eval_ok, eval_issues = verify_eval_locks(bridge, spec)
         if not eval_ok:
             log_line("EVAL LOCK VIOLATED BEFORE CRITIC: {}".format("; ".join(eval_issues)))
@@ -2815,7 +2908,7 @@ def _main_core(emit_ref: List[Any]) -> int:
         elif (completed_runs or has_unreviewed_result or bool(grad_ready)) and not (already_reviewed_wave and not completed_runs):
             previous_reviews = len(tree.get("reviews", []))
             c_stage = (
-                choose_critic_stage(tree, ingested_node_ids, completed_runs, graduation_ready=grad_ready)
+                choose_critic_stage(tree, ingested_node_ids, completed_runs, graduation_ready=grad_ready, spec=spec)
                 if args.profile
                 else "critic"
             )
@@ -3175,6 +3268,11 @@ def _main_core(emit_ref: List[Any]) -> int:
                 )
                 if consumed_n:
                     log_line("Marked {} HITL directive(s) consumed for Wave {:03d}.".format(consumed_n, next_wave))
+            if current_mission_sha:
+                rt_d = read_runtime()
+                if rt_d.get("last_mission_sha256") != current_mission_sha:
+                    rt_d["last_mission_sha256"] = current_mission_sha
+                    bridge.write_json_atomic(paths["runtime"], rt_d)
             sync_docs_if_enabled(bridge, paths, local_state_script, args)
 
         waves_executed += 1

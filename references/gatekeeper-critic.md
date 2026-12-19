@@ -69,7 +69,7 @@ Act as a demanding, visionary **CCF-A Area Chair (CVPR / ICCV / NeurIPS / ICML /
 
 ## 5. Critic Output Format (Saved via `research_state.py record-review`)
 
-Every Critic turn MUST record a review in `.autoresearch/reviews/wave-<NNN>-critic.md` and update `tree.json`:
+Every Critic turn MUST record a review in `.autoresearch/reviews/wave-<NNN>-critic.md` and update `tree.json` (prefer atomic `research_state.py record-review-batch --file - <<'EOF'` when reviewing `>= 2` nodes in one wave; deferred reserve eviction runs once after all verdicts pass, with zero stray files on error):
 - **Scores**: 1-5 across all 5 rubric dimensions citing exact `metrics.json` / `diagnostics.json` / `run_history` evidence.
 - **Per-Node Verdict**: `node_id -> DEEPEN | EXTEND | DIAGNOSE | PARK | PIVOT | KILL | REFRAME`.
 - **Stage-B Eligibility Judgment**: `--approve-stage-b` ONLY when concrete Stage-A metric, slice, or scaling-slope evidence supports Stage-B.
