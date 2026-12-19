@@ -3,7 +3,7 @@ research_mode: <conservative|aggressive>
 mode_confirmed_by_user: <explicit-user-confirmation-required>
 development_domains: []
 confirmation_domains: []
-control_server: gpu-controller
+control_server: gpu-ctrl
 project_dir: /mnt/nas/projects/<project_name>
 repo_dir: /mnt/nas/projects/<project_name>/repo
 dataset_nas_path: /mnt/nas/datasets/<dataset_name>
@@ -28,7 +28,12 @@ profile: <economy|balanced|research-max|research-ultra>
 reasoning_effort: ""
 model: gpt-6.3-astra
 service_tier: ""
-# Optional scheduling governance overrides (defaults shown; surfaced in launch confirmation table):
+# Optional paper benchmark validation suites (flat strings: "name | /abs/nas/path | description"):
+# stage_b_suites:
+#   - "main_ext | /mnt/nas/datasets/<ext_name> | Main external & ablation table (read-only, zero feedback tuning)"
+# stage_c_blind_suites:
+#   - "blind_holdout | /mnt/nas/datasets/<blind_name> | One-shot prospective zero-tuning blind table (after human confirmation)"
+# Optional scheduling & graduation governance overrides (defaults shown; surfaced in launch confirmation table):
 max_active_focus: 3
 max_wait_waves: 2
 incubation_trials: 3
@@ -38,6 +43,10 @@ explore_gpu_reserve: auto
 new_family_cadence: 4
 pareto_protection: true
 batch_fill_gpus: true
+graduation_min_signals: 2
+graduation_require_nonnegative_primary: true
+max_stage_b_per_lineage: 1
+max_stage_b_candidates: 4
 ---
 
 # CCF-A Autoresearch Mission Charter (任务书模板)
@@ -52,8 +61,8 @@ batch_fill_gpus: true
 
 ---
 
-## 1. NAS 路径与运行环境（必填，默认在 `gpu-controller` 控制节点运行）
-- **默认控制节点**：`gpu-controller`（直挂 NAS `/mnt/nas`，守护进程跑在 `gpu-controller` 的 `tmux` 里，通过 `$remote-gpu-orchestrator` 跨全集群调度空闲卡）
+## 1. NAS 路径与运行环境（必填，默认在 `gpu-ctrl` 控制节点运行）
+- **默认控制节点**：`gpu-ctrl`（直挂 NAS `/mnt/nas`，守护进程跑在 `gpu-ctrl` 的 `tmux` 里，通过 `$remote-gpu-orchestrator` 跨全集群调度空闲卡）
 - **NAS 项目根目录 (`project_dir`)**：`/mnt/nas/projects/<project_name>`
 - **NAS 代码仓路径 (`repo_dir`)**：`/mnt/nas/projects/<project_name>/repo`
 - **数据集 NAS 路径 & Scratch Key**：`/mnt/nas/datasets/<dataset_name>`（`dataset_key`: `<dataset_key>`）
@@ -74,8 +83,11 @@ batch_fill_gpus: true
 ## 4. Stage-A（小规模验证）与 Stage-B（全量实验）口径（必填）
 - **Stage-A 缩小问题宽度的方式**（*建议缩小问题宽度而非人为截断 Epoch，保证完整收敛与顿悟空间；若属于 LoRA/VLM 微调类天然短 epoch 任务，请在交互确认时说明*）：
   - 例如：使用 20% 分层子集 / 小基准（如 CIFAR-100 / Mini-Bench）/ 轻量骨干（如 ViT-S / ResNet-50）/ 单固定 Seed
-- **Stage-B 全量标准（建议含多 Seed 与核心消融）**：
+- **Stage-B 全量标准（建议含多 Seed、核心消融与论文验收表）**：
   - 例如：全量数据集 + 目标旗舰骨干 + 3 Seeds（报 mean ± std）+ 核心 SOTA 基线与消融
+  - 若论文还有**跨基准主表 / 完整外域消融表**，请显式填入顶部 `stage_b_suites`（格式 `name | /abs/nas/path | description`，只读防回喂调参）；若仅单数据集，请在此写明「仅主数据集」。
+  - 若有 **prospective zero-tuning blind** 一次性盲测表，请显式填入 `stage_c_blind_suites`（并在第 5 节写明对 `stage_b_suites`/`stage_c_blind_suites` 的只读豁免，避免与“禁止读取其他项目”禁令冲突）。
+  - **毕业晋升门禁**默认：`>= 2` 项 Stage-E 正向信号且主开发指标 `>= 0`（或源域/切片/缩放斜率通道达标），每谱系最多 `1` 个代表、全局最多 `Top-4` 谱系进入 Stage-B 套件。
 
 ## 5. 可修改边界与绝对禁区
 - **允许探索与修改的模块**：如 `models/`、`losses/`、`train.py`、采样/对齐策略
@@ -96,7 +108,7 @@ batch_fill_gpus: true
   - `balanced`（🔵 均衡档：战略探索+Idea/关键 Critic/终审 `XHigh`，轻量复核/核心实现 `High`，常规码/Debug `Medium`）
   - `research-max`（Max）创新构思、深度评审和终审用 Max，常规评审和核心实现用 High，常规实现和排错用 Medium。
   - `research-ultra`（Ultra）创新构思、深度评审和终审用 Ultra，常规评审和核心实现用 Max，常规实现和排错用 High。
-- **模型与加速（可选）**：默认 `model: gpt-6.3-astra`（在 `gpu-controller` 若需继承其默认配置可填 `""`）；通宵挂机默认标准档 `service_tier: ""`（省 33%–50% 成本，仅交互调试需要加速时设 `priority`）
+- **模型与加速（可选）**：默认 `model: gpt-6.3-astra`（在 `gpu-ctrl` 若需继承其默认配置可填 `""`）；通宵挂机默认标准档 `service_tier: ""`（省 33%–50% 成本，仅交互调试需要加速时设 `priority`）
 - **调度防饿死与并发治理（可选，默认展示在启动参数确认表中供用户核对）**：
   - `max_active_focus: 3`（同时在研 `INCUBATE`/`DEEPEN` 谱系上限 `M`）、`max_wait_waves: 2`（超 2 波未跑自动 P0 强制抢占）、`incubation_trials: 3`（单谱系孵化上限）
   - `reserve_capacity: 8`（候选池上限，优先淘汰被前沿严格支配项）、`max_auto_revisits: 1`（每节点自动最多复审 1 次）

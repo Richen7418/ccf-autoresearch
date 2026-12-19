@@ -54,7 +54,7 @@ def validate_queue(items, tree, spec, cap):
             raise ValueError("incomplete plan card")
         it = {k: raw[k].strip() for k in FIELDS}
         it.update({k: raw.get(k) for k in ("stage", "track", "parent", "config", "gpus")})
-        if (it["stage"] not in ("A","E") or it["track"] not in TRACKS
+        if (it["stage"] not in ("A","B","E") or it["track"] not in TRACKS
                 or type(it["gpus"]) is not int or not 1 <= it["gpus"] <= cap
                 or not isinstance(it["config"], dict) or not it["config"]
                 or len(encode(it["config"])) > 1200):
@@ -70,6 +70,10 @@ def validate_queue(items, tree, spec, cap):
                     or nodes[parent].get("stage")!="A" or nodes[parent].get("is_baseline")):
                 raise ValueError("invalid screen proposal")
             identity = ("E", parent)
+        elif it["stage"] == "B":
+            if (not parent or nodes[parent].get("stage") != "A" or nodes[parent].get("is_baseline")):
+                raise ValueError("invalid stage B proposal")
+            identity = ("B", parent, queue_key(it))
         else:
             identity = ("A", queue_key(it))
         if identity in seen or queue_key(it) in keys:
@@ -121,6 +125,19 @@ def queue_view(items, tree, spec, cap, submitted=()):
             state = "over_budget"
         elif it["stage"] == "E":
             state = "recheck_gate" if parent in ready else "review"
+        elif it["stage"] == "B":
+            dup_b = any(
+                x.get("stage") == "B"
+                and (x.get("supporting_stage_a_node") == parent or x.get("parent_id") == parent)
+                and node_key(x) == queue_key(it)
+                for x in nodes.values()
+            )
+            if dup_b:
+                state = "used"
+            elif n.get("approve_stage_b") and n.get("critic_verdict") == "DEEPEN":
+                state = "recheck_gate"
+            else:
+                state = "review"
         elif it["track"] == "incubation" or n.get("critic_verdict") == "INCUBATE" or n.get("incubation_root"):
             if spec.get("research_mode")!="aggressive":
                 state = "review"
@@ -170,6 +187,11 @@ def decision(tree, spec, wave, previous, queue, human=(), submitted=(), frontier
         has_new_card = any(q.get("track") == "new_mechanism" for q in ready)
         if not has_new_card:
             reasons.append("new_family_cadence")
+    pending_b = set(sched.get("stage_b_pending") or [])
+    if pending_b:
+        covered_b = any(q.get("stage") == "B" and q.get("parent") in pending_b for q in ready)
+        if not covered_b:
+            reasons.append("stage_b_graduation")
     if wave-last >= 5:
         reasons.append("five_wave_review")
     if aggressive and priority["stagnant"] and priority["first_screen"] > previous.get("stagnation_reviewed",0):
@@ -285,6 +307,11 @@ def brief(info, critic=False):
                 "focus_gpu_budget",
                 "batch_fill_gpus",
                 "target_parallel_jobs",
+                "graduation_ready_ids",
+                "stage_b_pending",
+                "graduated_stage_b_count",
+                "max_stage_b_candidates",
+                "stage_b_slots_remaining",
             )
             if k in sched
         }

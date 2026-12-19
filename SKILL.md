@@ -14,7 +14,7 @@ metadata:
 
 # CCF-A Autoresearch (CV / Multimodal / ML)
 
-Run continuous, rigorous, publication-grade autonomous research loops for CCF-A venues (CVPR, ICCV, ECCV, NeurIPS, ICML, ICLR, AAAI, TPAMI, ACM MM). **Recommended control host: Linux NAS controller (`gpu-controller`)** (NAS mounted directly at `/mnt/nas`, daemon runs inside `tmux` for 24/7 autonomy even when your laptop sleeps, dispatching GPU experiments cluster-wide across all idle GPUs via `$remote-gpu-orchestrator`). Zero project files are stored on Mac.
+Run continuous, rigorous, publication-grade autonomous research loops for CCF-A venues (CVPR, ICCV, ECCV, NeurIPS, ICML, ICLR, AAAI, TPAMI, ACM MM). **Default control host: `gpu-ctrl`** (NAS mounted directly at `/mnt/nas`, daemon runs inside `tmux` on `gpu-ctrl` for 24/7 autonomy even when Mac sleeps, dispatching GPU experiments cluster-wide across all idle GPUs via `$remote-gpu-orchestrator`). Zero project files are stored on Mac.
 
 ## Required user choice for each new project
 
@@ -41,13 +41,14 @@ Ask explicitly “这个新项目选择保守模式（严格逐级晋升）还�
    - Unexpected large gains on secondary axes (OOD, ECE calibration, 3×+ convergence/memory efficiency, or exposing universal SOTA flaws) set `serendipity_flag` (exempt from strikes) and allow the Critic to issue **`REFRAME`** (Discovery Alert pausing for human strategic steering).
    - Prior-work checks focus primarily on **whether the target problem/bottleneck is already cleanly solved**; borrowing, adapting, and improving methods from other domains is encouraged rather than harshly rejected.
 6. **Mission Charter Validation & Explicit User Launch Gate (6 Mandatory Items)**: NEVER write an unvalidated `mission.md` or launch `research_daemon.py` using guessed defaults! Before persisting anything to NAS or launching:
-   - Run **Phase -1 (`validate-mission`)** to check the user's Mission Charter (frontmatter + body) for 🔴 **Red Blockers** (placeholders, Mac/tmp paths, missing NAS paths/eval locks/Stage-A&B scope, missing or conflicting 6 launch items) and 🟡 **Yellow Quality Warnings** (missing diagnostic slices, missing forbidden boundaries, missing multi-seed Stage-B rigor, or Stage-A short-epoch caution);
+   - Run **Phase -1 (`validate-mission`)** to check the user's Mission Charter (frontmatter + body) for 🔴 **Red Blockers** (placeholders, Mac/tmp paths, missing NAS paths/eval locks/Stage-A&B scope, missing or conflicting 6 launch items, `stage_b_suites` vs. `stage_c_blind_suites`/dev overlap, or external suite paths contradicted by blanket body bans) and 🟡 **Yellow Quality Warnings** (missing diagnostic slices, missing `stage_b_suites`/`stage_c_blind_suites` paper validation plan, missing forbidden boundaries, missing multi-seed Stage-B rigor, or Stage-A short-epoch caution);
    - Present missing/ambiguous items with concrete fill-in options and **discuss any open questions with the user BEFORE writing `mission.md` to NAS**;
    - Explicitly confirm ALL 6 mandatory launch items: (1) **Validated Mission Charter (`mission.md`)**, (2) **`--max-gpus <K>`**, (3) **`--max-hours <H>` and/or `--max-waves <N>`**, (4) **target GitHub repo (`--github-repo <owner/repo|url>` or explicit `none`)**, (5) **reasoning compute tier (`--profile economy | balanced | research-max | research-ultra` or uniform `--reasoning-effort`)** and (6) **explicit research mode** — `research_daemon.py` programmatically re-validates `mission.md` and rejects launches with any Red blocker or parameter mismatch!
 7. **Pareto Protection, Bounded Reserve Pool (`PARK`, cap=8) & Anti-Starvation Scheduling Governance**:
    - **Pareto Protection Gate**: A non-collapsed candidate with a clear gain on any `secondary_metrics` or diagnostic slice MUST NOT be permanently `KILL`ed (requires `--pareto-override-reason` to override). Prefer `INCUBATE` (or `DIAGNOSE` in `conservative` mode) if active focus `< M`, or `PARK` into the Reserve Pool if focus slots are full. Surface small-slice variance hints so noisy slices can be overridden cleanly rather than saturating `M`.
    - **Active Focus WIP Cap (`M = 3`), Legacy Transition & Aging Preemption (`W_max = 2`)**: At most `M=3` concurrent `INCUBATE`/`DEEPEN` lineages may stay active (each capped at `3` incubation trials). Legacy projects already above `M` enter a smooth **WIP Transition Period** (`wip_overflow_transition=true`: freeze new admissions and drain or park weakest excess lineages to `<= M` without killing in-flight work). Any approved focus lineage waiting `>= 2` waves without follow-up automatically escalates to **P0 Mandatory Preemption** in the next wave (never starved behind screening queues or runtime-matching heuristics).
-   - **Bounded Reserve Pool (`cap = 8`, max `1` auto revisit)**: Strictly dominated overflow is evicted first (`evicted_from_reserve`, still visible in Web UI). While active focus/frontier runs, parked items defer unless a slot opens or a `reopen_trigger` matches; reopened nodes (`revisit_count >= 1`) cannot be re-parked.
+   - **Bounded Reserve Pool (`cap = 8`, max `1` auto revisit, Stage-E Pareto-Aware)**: Strictly dominated overflow is evicted first (`evicted_from_reserve`, still visible in Web UI). In `aggressive` mode, dominance compares Stage-A **and** Stage-E gains (`macro_bacc`, `macro_auroc`, `worst_domain`), and `graduation_ready` candidates are NEVER evicted. While active focus/frontier runs, parked items defer unless a slot opens or a `reopen_trigger` matches; reopened nodes (`revisit_count >= 1`) cannot be re-parked.
+   - **Graduation Gate, `stage_b_suites` & One-Shot `stage_c_blind_suites`**: Mature fidelity-verified lineages meeting `graduation_min_signals` (`>= 2` Stage-E signals & non-negative `macro_bacc`, or source/slice/scaling channels) surface as `graduation_ready` (up to `max_stage_b_per_lineage=1` per lineage and `max_stage_b_candidates=4` globally). Critic MUST either issue `DEEPEN --approve-stage-b` (auto-executing read-only `stage_b_suites` with zero feedback tuning; bypasses WIP `M` and restores parked status) OR explicitly decline with `--reject-graduation-reason`. Once `stage_b_suites` finish and `stage_c_blind_suites` exist, Critic issues `REFRAME` to pause and send a zero-token QQ/SMTP confirmation email before any one-shot blind Stage-C run.
    - **Exploration Floor, Atomic `jobs.json` Packing & Duration-Matched Batch-Fill**: On `max_gpus >= 2`, `explore_gpu_reserve=auto` holds `1` GPU (`max_gpus` 2–3) or `2` GPUs (`max_gpus >= 4`) for fresh `new_mechanism` exploration (`0` on single-GPU), and `new_family_cadence=4` forces a fresh family pilot after 4 consecutive waves without one (on `1` GPU, `starved_p0` runs first and `new_family_due` carries to the very next wave). Critic batches multi-node approvals; Builder prefers packing same-wave parallel jobs into ONE multi-job `jobs.json` (and registers multiple `run_id`s via `--active-run-ids` when heterogeneous protocols cannot share a run — never assert single-manifest across a wave), grouping similar-duration P1/P2 jobs while never deferring `starved_p0`.
 8. **Event-Driven Continuity Over Self-Scheduled Cron**: Never create self-pinging cron timers inside a long chat session. Use `scripts/research_daemon.py` for zero-token monitoring (tracking concurrent `active_run_ids` lists so partial-batch repairs never orphan healthy jobs), independent Critic and role-specific Strategy/Builder turns routed by `--profile`, and curated GitHub sync (`research/log` branch; `main` pristine).
 9. **Zero-token self-alerts without model polling**. Follow [alert setup](references/attention.md) for unattended launches and resumes:
@@ -114,6 +115,9 @@ python3 scripts/research_state.py init \
 |---|---|---|---|
 | **科研模式与边界** | `research_mode` | `<conservative \| aggressive>` (`mode_confirmed_by_user: true`) | 必填；禁止推断或沿用旧项目 |
 | | `development_domains` / `confirmation_domains` | `<[...]>` / `<[...]>` | 开发域与最终确认域严格隔离 |
+| **论文验收套件与毕业** | `stage_b_suites` | `<[name \| /abs/path \| desc] \| []>` | 毕业后自动跑的只读论文主表/消融/跨基准套件（禁回喂调参） |
+| | `stage_c_blind_suites` | `<[name \| /abs/path \| desc] \| []>` | 一次性盲测套件（定型后 `REFRAME` 邮件确认再跑） |
+| | `graduation_policy` | `>= 2 项信号 & 主开发指标>=0 \| 每谱系 1 个 \| Top-4 谱系` | 谱系成熟后强制触发毕业评审，防止领先节点停死在 Stage-A |
 | **算力与预算** | `max_gpus` / `max_hours` / `max_waves` | `<K>` / `<H>` / `<N>` | GPU 硬上限 + 至少一项时长/波次上限 |
 | | `profile` / `model` / `service_tier` | `<tier>` / `gpt-6.3-astra` / `""` (standard) | 推理档位、模型与是否加速 |
 | | `github_repo` / `--sync-github` | `<owner/repo \| none>` | 仅同步 curated `research/*.md` |
@@ -134,10 +138,10 @@ Always map user launch preferences explicitly to `research_daemon.py` flags befo
 - Target GitHub repository (**REQUIRED if syncing**): `--github-repo <owner/repo|url> --sync-github` (verified against `origin` before pushing to `research/log`; omit `--sync-github` if user opts out).
 - Reasoning compute tier (**REQUIRED — ask the user!**): map 省钱档 -> `--profile economy`, 均衡档 -> `--profile balanced`, Max -> `--profile research-max`, Ultra -> `--profile research-ultra`. (Only use `--reasoning-effort <level>` instead of `--profile` if the user explicitly asks for one uniform effort across every stage.)
 - Fast acceleration on/off: **default standard tier `--service-tier ""`** (saves 33%–50% token/credit cost during unattended multi-hour GPU runs); pass `--service-tier priority` ONLY if the user explicitly requests fast interactive acceleration.
-- Self-email alerts (auto-enabled on `gpu-controller` when `~/.config/ccf-autoresearch/email.env` is configured): sends zero-token QQ/SMTP self-emails on human-review pauses, unexpected stops, deadline cutoff, and clean completion (pass `--no-email-notify` to disable for a run, or `--email-events needs_confirmation,unexpected_stop` to restrict events).
+- Self-email alerts (auto-enabled on `gpu-ctrl` when `~/.config/ccf-autoresearch/email.env` is configured): sends zero-token QQ/SMTP self-emails on human-review pauses, unexpected stops, deadline cutoff, and clean completion (pass `--no-email-notify` to disable for a run, or `--email-events needs_confirmation,unexpected_stop` to restrict events).
 
 ```bash
-# Run inside tmux on gpu-controller (default control host with direct NAS mount):
+# Run inside tmux on gpu-ctrl (default control host with direct NAS mount):
 python3 ~/.codex/skills/ccf-autoresearch/scripts/research_daemon.py \
   --project-dir /mnt/nas/projects/<name> \
   --max-gpus <USER_SPECIFIED_GPUS> \
@@ -150,9 +154,9 @@ python3 ~/.codex/skills/ccf-autoresearch/scripts/research_daemon.py \
   --poll-interval 180 \
   --sync-github
 ```
-*(When running directly inside `tmux` on `gpu-controller`, `--codex-mode` auto-defaults to `local` using `gpu-controller`'s own `~/.codex/config.toml` provider—pass `--model ""` to inherit `gpu-controller`'s configured default model if its provider does not expose `gpt-6.3-astra`. If invoked from Mac, `--codex-mode` defaults to `remote` on `--server gpu-controller` so nothing runs on Mac; pass `--codex-mode local` on Mac ONLY if you specifically want to use Mac's official `gpt-6.3-astra` / `ultra`/`max` quota while keeping 100% project files on NAS and keeping Mac awake.)*
+*(When running directly inside `tmux` on `gpu-ctrl`, `--codex-mode` auto-defaults to `local` using `gpu-ctrl`'s own `~/.codex/config.toml` provider—pass `--model ""` to inherit `gpu-ctrl`'s configured default model if its provider does not expose `gpt-6.3-astra`. If invoked from Mac, `--codex-mode` defaults to `remote` on `--server gpu-ctrl` so nothing runs on Mac; pass `--codex-mode local` on Mac ONLY if you specifically want to use Mac's official `gpt-6.3-astra` / `ultra`/`max` quota while keeping 100% project files on NAS and keeping Mac awake.)*
 
-**After dispatch, before leaving the launching chat**, complete [the alert setup](references/attention.md): verify controller-side self-email status (`python3 scripts/notify_email.py --check` on `gpu-controller`) and optionally start/verify the Mac desktop watcher if desired. Record which alert channels are active and when checks stop. Do not claim a live alert on the basis of a tmux session alone.
+**After dispatch, before leaving the launching chat**, complete [the alert setup](references/attention.md): verify controller-side self-email status (`python3 scripts/notify_email.py --check` on `gpu-ctrl`) and optionally start/verify the Mac desktop watcher if desired. Record which alert channels are active and when checks stop. Do not claim a live alert on the basis of a tmux session alone.
 
 ### Reasoning Compute Tiers (Token-Optimized Per-Stage Dynamic Effort Routing)
 
@@ -194,9 +198,9 @@ Each wave executes role-specific turns (2–3 turns/wave instead of 4–6):
 ### Interactive Exploration Tree & HITL Workbench (`web_ui.py`)
 
 Inspect the live solution tree, compare node schemes/slices/longitudinal curves, browse the bottom Reserve Pool (`PARK` / `revisiting` / `evicted`), promote candidates (`设为探索方向`), or submit binding Human-in-the-Loop directives stored in `.autoresearch/human_directives.json` (auto-injected at highest priority into the next wave's Critic/Strategy/Builder turns):
-- **From Mac (via SSH to `gpu-controller` NAS, zero port forwarding)**:
+- **From Mac (via SSH to `gpu-ctrl` NAS, zero port forwarding)**:
   `python3 ~/.codex/skills/ccf-autoresearch/scripts/web_ui.py --projects-root /mnt/nas/projects --open`
-- **Directly on `gpu-controller` (`tmux`, direct NAS)**:
+- **Directly on `gpu-ctrl` (`tmux`, direct NAS)**:
   `python3 ~/.codex/skills/ccf-autoresearch/scripts/web_ui.py --projects-root /mnt/nas/projects --host 127.0.0.1 --port 8765` *(or `--host 0.0.0.0 --token <secret>` for LAN access)*.
 - CLI directive management: `python3 scripts/research_state.py hitl --project-dir <dir> --action list|add|cancel ...`.
 

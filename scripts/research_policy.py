@@ -23,7 +23,38 @@ DEFAULT_SCHEDULING = {
     "new_family_cadence": 4,
     "pareto_protection": True,
     "batch_fill_gpus": True,
+    "graduation_min_signals": 2,
+    "graduation_require_nonnegative_primary": True,
+    "max_stage_b_per_lineage": 1,
+    "max_stage_b_candidates": 4,
 }
+
+
+def _finite(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def parse_suite_entries(raw):
+    """Parse flat YAML list (or comma-separated string) of 'name | /abs/nas/path | description' entries."""
+    items = []
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    elif isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+    else:
+        return []
+    parsed = []
+    for entry in items:
+        if entry.lower() in ("none", "null", "~"):
+            continue
+        parts = [p.strip() for p in entry.split("|")]
+        name = parts[0] if len(parts) >= 1 else ""
+        path = parts[1] if len(parts) >= 2 else ""
+        desc = " | ".join(parts[2:]).strip() if len(parts) >= 3 else ""
+        parsed.append({"raw": entry, "name": name, "path": path, "description": desc})
+    return parsed
 
 
 def load_policy(mode):
@@ -118,8 +149,15 @@ def resolve_scheduling_config(spec=None, daemon_args=None, meta=None):
         "reserve_capacity",
         "max_auto_revisits",
         "new_family_cadence",
+        "graduation_min_signals",
+        "max_stage_b_per_lineage",
+        "max_stage_b_candidates",
     )
-    bool_keys = ("pareto_protection", "batch_fill_gpus")
+    bool_keys = (
+        "pareto_protection",
+        "batch_fill_gpus",
+        "graduation_require_nonnegative_primary",
+    )
 
     for k in int_keys:
         if k in meta and not _is_unset_scalar(meta.get(k)):
@@ -143,6 +181,9 @@ def resolve_scheduling_config(spec=None, daemon_args=None, meta=None):
             ("max_wait_waves", "max_wait_waves"),
             ("reserve_capacity", "reserve_capacity"),
             ("new_family_cadence", "new_family_cadence"),
+            ("graduation_min_signals", "graduation_min_signals"),
+            ("max_stage_b_per_lineage", "max_stage_b_per_lineage"),
+            ("max_stage_b_candidates", "max_stage_b_candidates"),
         )
         for attr, key in cli_map:
             val = getattr(daemon_args, attr, None)
@@ -196,6 +237,9 @@ def validate_scheduling_meta(meta, max_gpus=None):
         ("reserve_capacity", "候选池容量上限"),
         ("max_auto_revisits", "候选池自动复审上限"),
         ("new_family_cadence", "新机制家族探索保底周期"),
+        ("graduation_min_signals", "毕业所需最少 Stage-E 正向信号数"),
+        ("max_stage_b_per_lineage", "单谱系进入 Stage-B 最多代表数"),
+        ("max_stage_b_candidates", "全局进入 Stage-B 最多谱系数"),
     )
     for field, label in pos_int_fields:
         if field not in meta or _is_unset_scalar(meta.get(field)):
@@ -232,7 +276,7 @@ def validate_scheduling_meta(meta, max_gpus=None):
                     "应设为 `auto` 或小于 `max_gpus` 的非负整数。",
                 ))
 
-    for bfield in ("pareto_protection", "batch_fill_gpus"):
+    for bfield in ("pareto_protection", "batch_fill_gpus", "graduation_require_nonnegative_primary"):
         if bfield not in meta or _is_unset_scalar(meta.get(bfield)):
             continue
         raw_b = meta.get(bfield)
@@ -245,6 +289,246 @@ def validate_scheduling_meta(meta, max_gpus=None):
                 "建议保持默认值 `true`。",
             ))
     return errors
+
+
+def evaluate_graduation_candidates(tree, spec, wave, sched_cfg=None):
+    """Identify mature, fidelity-verified Stage-A candidates eligible to graduate into Stage-B suites."""
+    tree = tree or {}
+    spec = spec or {}
+    nodes = tree.get("nodes", {}) or {}
+    reviews = tree.get("reviews", []) or []
+    cfg = dict(sched_cfg) if sched_cfg is not None else resolve_scheduling_config(spec)
+    cur_wave = int(wave or 0)
+    mode = str(spec.get("research_mode") or "conservative")
+    primary_key = spec.get("primary_metric", "primary_metric")
+    direction = str(spec.get("direction") or "maximize").lower()
+    min_gain = float(spec.get("stage_a_min_gain", 0.0) or 0.0)
+    max_drop = abs(float(spec.get("stage_a_max_primary_drop", 0.005) or 0.005))
+    collapse_tol = max(0.05, 5.0 * max_drop)
+    inc_trials = int(cfg.get("incubation_trials", 3))
+    grad_min_sig = int(cfg.get("graduation_min_signals", 2))
+    grad_nonneg = bool(cfg.get("graduation_require_nonnegative_primary", True))
+    max_per_lineage = max(1, int(cfg.get("max_stage_b_per_lineage", 1)))
+    max_candidates = max(1, int(cfg.get("max_stage_b_candidates", 4)))
+
+    def _imp(c_v, b_v):
+        return (float(c_v) - float(b_v)) if direction == "maximize" else (float(b_v) - float(c_v))
+
+    # Locate Stage-A baseline primary metric
+    base_val = None
+    for bname in ("baseline_stage_a", "baseline"):
+        bn = nodes.get(bname)
+        if bn and str(bn.get("stage") or "A").upper() == "A":
+            bv = (bn.get("metrics") or {}).get(primary_key, (bn.get("metrics") or {}).get("primary_metric"))
+            if _finite(bv):
+                base_val = float(bv)
+                break
+    if base_val is None:
+        for bn in nodes.values():
+            if bn.get("is_baseline") and str(bn.get("stage") or "A").upper() == "A":
+                bv = (bn.get("metrics") or {}).get(primary_key, (bn.get("metrics") or {}).get("primary_metric"))
+                if _finite(bv):
+                    base_val = float(bv)
+                    break
+
+    # Latest review wave per node (fallback when registered_wave / approved_wave absent)
+    latest_rev_wave = {}
+    for r in reviews:
+        nid = r.get("node_id")
+        try:
+            rw = int(r.get("wave") or 0)
+        except Exception:
+            rw = 0
+        if nid and rw > latest_rev_wave.get(nid, 0):
+            latest_rev_wave[nid] = rw
+
+    # Stage-B pending nodes & already-graduated lineage roots
+    stage_b_pending = []
+    graduated_roots = set()
+    for nid, n in nodes.items():
+        if n.get("is_baseline"):
+            continue
+        stage = str(n.get("stage") or "A").upper()
+        status = str(n.get("status") or "")
+        if stage == "B" and status not in ("crash", "pruned"):
+            sup = n.get("supporting_stage_a_node") or n.get("parent_id") or nid
+            sup_node = nodes.get(sup, {})
+            graduated_roots.add(sup_node.get("incubation_root") or sup)
+        elif stage == "A" and n.get("approve_stage_b") and str(n.get("critic_verdict") or "").upper() == "DEEPEN":
+            has_b_child = any(
+                (
+                    x.get("supporting_stage_a_node") == nid
+                    or (x.get("parent_id") == nid and str(x.get("stage") or "").upper() == "B")
+                )
+                and str(x.get("status") or "") not in ("crash", "pruned")
+                for x in nodes.values()
+            )
+            root = n.get("incubation_root") or nid
+            graduated_roots.add(root)
+            if not has_b_child:
+                stage_b_pending.append(nid)
+
+    stage_b_pending.sort()
+    slots_remaining = max(0, max_candidates - len(graduated_roots))
+
+    # Build Stage-E Pareto frontier across live, non-rejected, fidelity-verified nodes (used as one maturity criterion)
+    se_points = {}
+    for nid, n in nodes.items():
+        if n.get("is_baseline") or str(n.get("status") or "") in ("pruned", "crash", "reframe_alert"):
+            continue
+        if n.get("graduation_rejected_reason") or not n.get("fidelity_verified"):
+            continue
+        se = n.get("stage_e") or {}
+        gains = se.get("gains") if isinstance(se, dict) else None
+        if isinstance(gains, dict):
+            mb = gains.get("macro_bacc")
+            ma = gains.get("macro_auroc")
+            wd = gains.get("worst_domain")
+            if _finite(mb) and _finite(ma) and _finite(wd):
+                se_points[nid] = (float(mb), float(ma), float(wd))
+    se_pareto = set()
+    for nid, pt in se_points.items():
+        dominated = any(
+            oid != nid
+            and all(opt[i] >= pt[i] for i in range(3))
+            and any(opt[i] > pt[i] for i in range(3))
+            for oid, opt in se_points.items()
+        )
+        if not dominated:
+            se_pareto.add(nid)
+
+    # Scan eligible candidates grouped by lineage root
+    has_dev_domains = bool(spec.get("development_domains"))
+    by_root = {}
+    for nid, n in nodes.items():
+        if n.get("is_baseline") or str(n.get("stage") or "A").upper() != "A":
+            continue
+        root = n.get("incubation_root") or nid
+        if root in graduated_roots:
+            continue
+        if n.get("graduation_rejected_reason"):
+            continue
+        status = str(n.get("status") or "")
+        if status in ("pruned", "crash", "reframe_alert", "pending"):
+            continue
+        if not n.get("fidelity_verified"):
+            continue
+        diag = n.get("diagnostics") or {}
+        stab = diag.get("stability") if isinstance(diag, dict) else {}
+        if isinstance(stab, dict) and stab.get("catastrophic_collapse"):
+            continue
+
+        metrics = n.get("metrics") or {}
+        val = metrics.get(primary_key, metrics.get("primary_metric"))
+        if val is not None and not _finite(val):
+            continue
+        src_imp = None
+        if _finite(val) and base_val is not None:
+            src_imp = _imp(val, base_val)
+            if src_imp < -collapse_tol:
+                continue
+
+        se = n.get("stage_e") or {}
+        use_stage_e = (mode == "aggressive" and has_dev_domains and isinstance(se, dict) and bool(se.get("gains") or se.get("signals")))
+        qualified = False
+        qual_reason = ""
+        se_gains = {}
+        se_signals = []
+        if use_stage_e:
+            se_gains = se.get("gains") or {}
+            se_signals = list(se.get("signals") or [])
+            mb = se_gains.get("macro_bacc")
+            mb_ok = (not grad_nonneg) or (_finite(mb) and float(mb) >= 0.0)
+            if len(se_signals) >= grad_min_sig and mb_ok:
+                qualified = True
+                qual_reason = "stage_e({} signals: {}, macro_bacc={:+.4f})".format(
+                    len(se_signals),
+                    ",".join(se_signals),
+                    float(mb) if _finite(mb) else 0.0,
+                )
+        elif mode == "aggressive" and has_dev_domains:
+            # In aggressive mode with dev domains, wait for Stage-E before graduating unless scaling/slice explicitly verified
+            scaling_ev = str(n.get("scaling_evidence") or "").strip()
+            if scaling_ev:
+                qualified = True
+                qual_reason = "scaling_slope_override"
+        else:
+            slice_ev = str(n.get("slice_evidence") or "").strip()
+            scaling_ev = str(n.get("scaling_evidence") or "").strip()
+            if src_imp is not None and src_imp >= min_gain:
+                qualified = True
+                qual_reason = "source_primary_gain({:+.4f})".format(src_imp)
+            elif slice_ev and src_imp is not None and src_imp >= -max_drop:
+                qualified = True
+                qual_reason = "slice_evidence_within_tolerance"
+            elif scaling_ev:
+                qualified = True
+                qual_reason = "scaling_slope_override"
+
+        if not qualified:
+            continue
+
+        trials_used = sum(1 for x in nodes.values() if x.get("incubation_root") == root)
+        verdict = str(n.get("critic_verdict") or "").upper()
+        node_wave = 0
+        for wk in ("approved_wave", "registered_wave"):
+            try:
+                wv = int(n.get(wk) or 0)
+            except Exception:
+                wv = 0
+            if wv > node_wave:
+                node_wave = wv
+        if latest_rev_wave.get(nid, 0) > node_wave:
+            node_wave = latest_rev_wave[nid]
+        mature = (
+            trials_used >= inc_trials
+            or (verdict in ("INCUBATE", "DEEPEN", "PARK") and node_wave > 0 and cur_wave - node_wave >= 2)
+            or (trials_used >= 1 and nid in se_pareto)
+        )
+        if not mature:
+            continue
+
+        if mode == "aggressive" and has_dev_domains:
+            mb_r = float(se_gains["macro_bacc"]) if _finite(se_gains.get("macro_bacc")) else -1e9
+            wd_r = float(se_gains["worst_domain"]) if _finite(se_gains.get("worst_domain")) else -1e9
+            ma_r = float(se_gains["macro_auroc"]) if _finite(se_gains.get("macro_auroc")) else -1e9
+            src_r = float(src_imp) if src_imp is not None else -1e9
+            rank_key = (mb_r, wd_r, ma_r, src_r, nid)
+        else:
+            src_r = float(src_imp) if src_imp is not None else -1e9
+            rank_key = (src_r, nid)
+
+        by_root.setdefault(root, []).append({
+            "node_id": nid,
+            "root": root,
+            "trials_used": trials_used,
+            "reason": qual_reason,
+            "status": status,
+            "verdict": verdict,
+            "stage_e_gains": {k: se_gains[k] for k in ("macro_bacc", "macro_auroc", "worst_domain") if _finite(se_gains.get(k))},
+            "stage_e_signals": se_signals,
+            "source_delta": round(float(src_imp), 6) if src_imp is not None else None,
+            "_rank": rank_key,
+        })
+
+    representatives = []
+    for root, entries in by_root.items():
+        entries.sort(key=lambda e: e["_rank"], reverse=True)
+        representatives.extend(entries[:max_per_lineage])
+    representatives.sort(key=lambda e: e["_rank"], reverse=True)
+    selected = []
+    for entry in representatives[:slots_remaining]:
+        clean = {k: v for k, v in entry.items() if k != "_rank"}
+        selected.append(clean)
+
+    return {
+        "graduation_ready": selected,
+        "graduation_ready_ids": [e["node_id"] for e in selected],
+        "stage_b_pending": stage_b_pending,
+        "graduated_roots": sorted(graduated_roots),
+        "max_stage_b_candidates": max_candidates,
+        "stage_b_slots_remaining": slots_remaining,
+    }
 
 
 def analyze_scheduling_state(tree, spec, wave, max_gpus=1, sched_cfg=None):
@@ -421,6 +705,7 @@ def analyze_scheduling_state(tree, spec, wave, max_gpus=1, sched_cfg=None):
     focus_gpu_budget = max(1, cap - eff_reserve) if cap > 0 else 0
     batch_fill = bool(cfg.get("batch_fill_gpus", True))
     target_parallel_jobs = cap if (batch_fill and cap > 0) else 1
+    grad_info = evaluate_graduation_candidates(tree, spec, cur_wave, sched_cfg=cfg)
 
     return {
         "active_focus_count": len(active_focus_lineages),
@@ -444,6 +729,12 @@ def analyze_scheduling_state(tree, spec, wave, max_gpus=1, sched_cfg=None):
         "batch_fill_gpus": batch_fill,
         "max_gpus": cap,
         "target_parallel_jobs": target_parallel_jobs,
+        "graduation_ready": grad_info["graduation_ready"],
+        "graduation_ready_ids": grad_info["graduation_ready_ids"],
+        "stage_b_pending": grad_info["stage_b_pending"],
+        "graduated_stage_b_count": len(grad_info["graduated_roots"]),
+        "max_stage_b_candidates": grad_info["max_stage_b_candidates"],
+        "stage_b_slots_remaining": grad_info["stage_b_slots_remaining"],
     }
 
 
@@ -464,6 +755,19 @@ def format_launch_config_table(spec=None, sched_cfg=None, daemon_args=None, meta
         mode_conf = "true"
     dev_domains = meta.get("development_domains") if "development_domains" in meta else spec.get("development_domains", [])
     conf_domains = meta.get("confirmation_domains") if "confirmation_domains" in meta else spec.get("confirmation_domains", [])
+    raw_b_suites = meta.get("stage_b_suites") if "stage_b_suites" in meta else spec.get("stage_b_suites", [])
+    raw_c_suites = meta.get("stage_c_blind_suites") if "stage_c_blind_suites" in meta else spec.get("stage_c_blind_suites", [])
+    b_suite_names = [s["name"] for s in parse_suite_entries(raw_b_suites)]
+    c_suite_names = [s["name"] for s in parse_suite_entries(raw_c_suites)]
+    b_suite_disp = ", ".join(b_suite_names) if b_suite_names else "(未配置，仅主数据集全量)"
+    c_suite_disp = ", ".join(c_suite_names) if c_suite_names else "(未配置)"
+    nonneg_disp = "主开发指标>=0" if cfg.get("graduation_require_nonnegative_primary", True) else "不限主开发指标符号"
+    grad_disp = ">= {} 项信号 & {} | 每谱系最多 {} 个代表 | 总上限 Top-{} 谱系".format(
+        cfg.get("graduation_min_signals", 2),
+        nonneg_disp,
+        cfg.get("max_stage_b_per_lineage", 1),
+        cfg.get("max_stage_b_candidates", 4),
+    )
 
     max_gpus = (
         getattr(daemon_args, "max_gpus", None)
@@ -524,6 +828,9 @@ def format_launch_config_table(spec=None, sched_cfg=None, daemon_args=None, meta
     rows = [
         ("研究模式 (research_mode)", "{} (confirmed={})".format(mode, mode_conf or "true")),
         ("开发域 / 确认域", "dev={} | confirm={}".format(dev_domains or [], conf_domains or [])),
+        ("Stage-B 论文验收套件 (stage_b_suites)", b_suite_disp),
+        ("Stage-C 一次性盲测套件 (stage_c_blind_suites)", c_suite_disp),
+        ("毕业晋升门禁 (graduation_policy)", grad_disp),
         ("最大并发卡数 (max_gpus)", "{}".format(max_gpus)),
         ("时长 / 波次预算", "max_hours={} | max_waves={}".format(max_hours or "unlimited", max_waves or "unlimited")),
         ("推理档位 / 模型 / 加速", "{} | model={} | service_tier={}".format(tier_display, model or "inherit", svc_tier or "standard")),
@@ -595,10 +902,19 @@ def contract(meta, spec, now, wave):
     history = list(spec.get("mode_history", []))
     history.append(dict(previous=previous, mode=mode, after_wave=wave, timestamp=now,
                         confirmed_by_user=True, development_domains=dev))
-    return dict(research_mode=mode, mode_history=history, development_domains=dev,
-                confirmation_domains=meta.get("confirmation_domains") or [],
-                used_development_domains=sorted(set(spec.get("used_development_domains", [])
-                                                     + spec.get("development_domains", []) + dev)))
+    out = dict(research_mode=mode, mode_history=history, development_domains=dev,
+               confirmation_domains=meta.get("confirmation_domains") or [],
+               used_development_domains=sorted(set(spec.get("used_development_domains", [])
+                                                   + spec.get("development_domains", []) + dev)))
+    if "stage_b_suites" in meta:
+        out["stage_b_suites"] = [e["raw"] for e in parse_suite_entries(meta.get("stage_b_suites"))]
+    elif "stage_b_suites" in spec:
+        out["stage_b_suites"] = list(spec.get("stage_b_suites") or [])
+    if "stage_c_blind_suites" in meta:
+        out["stage_c_blind_suites"] = [e["raw"] for e in parse_suite_entries(meta.get("stage_c_blind_suites"))]
+    elif "stage_c_blind_suites" in spec:
+        out["stage_c_blind_suites"] = list(spec.get("stage_c_blind_suites") or [])
+    return out
 
 
 def screening_issues(spec, node, domains):
@@ -672,6 +988,27 @@ def role_prompt(spec, tree, wave, role):
     if spec.get("research_mode") != "aggressive":
         return ""
     policy = load_policy("aggressive")
+    grad = evaluate_graduation_candidates(tree, spec, wave)
+    b_suites = [e["name"] for e in parse_suite_entries(spec.get("stage_b_suites"))]
+    c_suites = [e["name"] for e in parse_suite_entries(spec.get("stage_c_blind_suites"))]
+    grad_block = ""
+    if grad["graduation_ready"] or grad["stage_b_pending"] or b_suites or c_suites:
+        grad_block = (
+            "Graduation & suites: stage_b_suites=%s stage_c_blind_suites=%s "
+            "graduation_ready=%s stage_b_pending=%s slots_remaining=%d/%d. "
+            "When graduation_ready is non-empty, Critic MUST either issue DEEPEN --approve-stage-b "
+            "for authorized Stage-B suites (strictly isolated, zero feedback tuning) OR explicitly reject "
+            "with --reject-graduation-reason. Never leave leading spent lineages stalled. "
+            "When all Stage-B suites finish and stage_c_blind_suites are configured, pause via REFRAME "
+            "for human confirmation before any one-shot Stage-C blind evaluation.\n"
+        ) % (
+            json.dumps(b_suites, ensure_ascii=False),
+            json.dumps(c_suites, ensure_ascii=False),
+            json.dumps(grad["graduation_ready_ids"], ensure_ascii=False),
+            json.dumps(grad["stage_b_pending"], ensure_ascii=False),
+            grad["stage_b_slots_remaining"],
+            grad["max_stage_b_candidates"],
+        )
     return """
 [Active research policy: aggressive, independent of reasoning effort]
 %s
@@ -680,13 +1017,13 @@ development inference only on these authorized domains: %s. Never train, fit thr
 calibrate on them. No implicit domain access. Preserve locks, leakage checks and all evidence.
 EXPLORE permits a faithful Stage A candidate to be screened even with negative source gain.
 INCUBATE grants at most %d follow-up trials per lineage for partial, novel or discordant signals.
-Use record-review --fidelity-verified only after evidence checks. No B approval with either verdict.
+Use record-review --fidelity-verified only after evidence checks. EXPLORE/INCUBATE alone do not bypass check-stage-b.
 Use check-stage-e before screening. Separate the E ledger from the source objective. Review signal,
-negative transfer and counterexamples first. Formal B still needs DEEPEN and check-stage-b.
+negative transfer and counterexamples first. Formal Stage B still needs DEEPEN --approve-stage-b and check-stage-b.
 Stage C requires an explicitly authorized fresh holdout, frozen plan and independent approval.
-For add-node use --method-family and --exploration-track. Use substantively different hypotheses,
+%sFor add-node use --method-family and --exploration-track. Use substantively different hypotheses,
 paired branch combinations and explicit falsifiers. Revisit literature after three stagnant screens.
 Budget targets (percent of exploration trials): %s. Current planning data: %s. Role: %s.
 """ % (policy["role"], json.dumps(spec.get("development_domains", []), ensure_ascii=False),
-       policy["incubation_trials"], json.dumps(policy["exploration_budget"]),
+       policy["incubation_trials"], grad_block, json.dumps(policy["exploration_budget"]),
        json.dumps(agenda(tree, spec, wave), ensure_ascii=False), role)

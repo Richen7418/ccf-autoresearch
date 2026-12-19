@@ -99,8 +99,10 @@ def clamp_effort_to_ceiling(effort, ceiling):
     return effort
 
 
-def choose_critic_stage(tree, ingested_node_ids, completed_runs):
+def choose_critic_stage(tree, ingested_node_ids, completed_runs, graduation_ready=None):
     """Route trivial/obvious waves to `critic_light` so Max/XHigh is reserved for high-stakes scientific verdicts."""
+    if graduation_ready:
+        return "critic"
     nodes = tree.get("nodes", {}) or {}
     unreviewed_nodes = [
         n
@@ -203,7 +205,8 @@ def advisory_prompt(
         ).format(reserve_count)
     else:
         reserve_clause = (
-            "Follow strict governance priority: (1) P0 STARVED (`starved_p0` in scheduling brief) comes FIRST; "
+            "Follow strict governance priority: (1) Stage-B graduation (`stage_b_pending` / `graduation_ready` in scheduling brief) "
+            "and P0 STARVED (`starved_p0`) come FIRST; "
             "(2) keep active focus lineages (`INCUBATE`/`DEEPEN`) <= `max_active_focus` (pause opening extra focus branches "
             "if focus is full, and queue Pareto overflow in the Reserve Pool instead); "
             "(3) if `new_family_due` is true or spare exploration GPU(s) are reserved (`explore_gpu_reserve_effective >= 1`), "
@@ -238,10 +241,10 @@ def advisory_prompt(
             "When `limit >= 2`, emit enough independent ready cards (up to {max_cards}) so Builder can pack idle GPUs in parallel. "
             "Finish the note with BEGIN_QUEUE on its own line, a strict JSON array of 3-{max_cards} distinct priority-ordered "
             "advisory cards, then END_QUEUE on its own line. Every card must have nonempty strings family, hypothesis, "
-            "basis, design, expected, falsifier, when, fallback, stage (A or E), track (new_mechanism, incubation, "
+            "basis, design, expected, falsifier, when, fallback, stage (A, B, or E; use B only for approved Stage-B suites), track (new_mechanism, incubation, "
             "cross_branch, high_risk, refutation), parent (existing node ID or null), gpus (positive integer within cap), "
             "config (nonempty JSON object). E requires an existing unscreened A parent in aggressive mode. "
-            "No B or C cards. No unsupported authority. Keep the prose short."
+            "No C cards (Stage-C blind suites require REFRAME human confirmation). No unsupported authority. Keep the prose short."
         ).replace("{max_cards}", str(max_cards)),
         "final": (
             "Simulate three independent CCF-A reviewer perspectives (Methodology/Theory, Empirical/Ablation, "

@@ -793,6 +793,12 @@ def _is_strictly_dominated(
     direction = spec.get("direction", "maximize")
     sec_keys = list(spec.get("secondary_metrics") or [])
     axes = [(primary_key, direction)] + [(str(k), slice_direction(str(k))) for k in sec_keys]
+    use_stage_e = str(spec.get("research_mode") or "") == "aggressive"
+    cand_se = cand.get("stage_e") if isinstance(cand.get("stage_e"), dict) else {}
+    cand_se_gains = cand_se.get("gains") if isinstance(cand_se.get("gains"), dict) else {}
+    has_cand_se = use_stage_e and any(
+        _is_finite_number(cand_se_gains.get(k)) for k in ("macro_bacc", "macro_auroc", "worst_domain")
+    )
 
     c_metrics = cand.get("metrics") or {}
     c_slices = cand.get("slice_metrics") or {}
@@ -805,6 +811,13 @@ def _is_strictly_dominated(
         if str(peer.get("stage") or "A").upper() != c_stage:
             continue
         if str(peer.get("status") or "") in ("pruned", "crash", "evicted_from_reserve", "reframe_alert"):
+            continue
+        peer_se = peer.get("stage_e") if isinstance(peer.get("stage_e"), dict) else {}
+        peer_se_gains = peer_se.get("gains") if isinstance(peer_se.get("gains"), dict) else {}
+        if has_cand_se and not any(
+            _is_finite_number(peer_se_gains.get(k)) for k in ("macro_bacc", "macro_auroc", "worst_domain")
+        ):
+            # A peer without Stage-E evidence cannot strictly dominate a candidate with Stage-E gains.
             continue
         p_metrics = peer.get("metrics") or {}
         p_slices = peer.get("slice_metrics") or {}
@@ -824,6 +837,19 @@ def _is_strictly_dominated(
                 break
             if diff > 1e-4:
                 strictly_better += 1
+        if not worse and has_cand_se:
+            for se_key in ("macro_bacc", "macro_auroc", "worst_domain"):
+                cv = cand_se_gains.get(se_key)
+                pv = peer_se_gains.get(se_key)
+                if not _is_finite_number(cv) or not _is_finite_number(pv):
+                    continue
+                comparable += 1
+                diff = float(pv) - float(cv)
+                if diff < -1e-6:
+                    worse = True
+                    break
+                if diff > 1e-4:
+                    strictly_better += 1
         if not worse and comparable > 0 and strictly_better > 0:
             return True
     return False
@@ -834,15 +860,19 @@ def enforce_reserve_capacity(
     capacity: int = DEFAULT_RESERVE_CAPACITY,
     spec: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """Keep at most `capacity` highest-priority parked nodes; evict strictly dominated overflow first."""
+    """Keep at most `capacity` highest-priority parked nodes; protect graduation_ready and evict dominated first."""
     parked = get_reserve_pool_nodes(tree)
     evicted = []  # type: List[str]
     if len(parked) <= capacity:
         return evicted
     peers = list((tree.get("nodes") or {}).values())
+    grad_ids = set(
+        policy.evaluate_graduation_candidates(tree, spec or {}, 999999).get("graduation_ready_ids", [])
+    )
     ranked = sorted(
         parked,
         key=lambda x: (
+            1 if str(x.get("node_id") or "") in grad_ids else 0,
             0 if _is_strictly_dominated(x, peers, spec) else 1,
             float(x.get("park_priority", 3.0) or 3.0),
             str(x.get("updated_at") or ""),
@@ -949,7 +979,8 @@ def check_stage_b_gate(
     slice_ev = str(support.get("slice_evidence") or "").strip()
     scaling_ev = str(support.get("scaling_evidence") or "").strip()
     evidence_ok = False
-    if isinstance(val, (int, float)) and base_val is not None:
+    collapse_tol = max(0.05, 5.0 * abs(max_drop))
+    if _is_finite_number(val) and _is_finite_number(base_val):
         delta = metric_delta(float(val), float(base_val), direction)
         report["stage_a_delta"] = round(delta, 6)
         report["stage_a_value"] = float(val)
@@ -964,6 +995,32 @@ def check_stage_b_gate(
             evidence_ok = True
             report["evidence_mode"] = "scaling_slope_override"
             report["scaling_evidence"] = scaling_ev
+        elif (
+            spec.get("research_mode") == "aggressive"
+            and support.get("fidelity_verified")
+            and isinstance(support.get("stage_e"), dict)
+            and delta >= -collapse_tol
+        ):
+            sched_cfg = policy.resolve_scheduling_config(spec)
+            se = support["stage_e"]
+            se_signals = list(se.get("signals") or [])
+            se_gains = se.get("gains") if isinstance(se.get("gains"), dict) else {}
+            mb = se_gains.get("macro_bacc")
+            min_sig = int(sched_cfg.get("graduation_min_signals", 2))
+            need_nonneg = bool(sched_cfg.get("graduation_require_nonnegative_primary", True))
+            mb_ok = (not need_nonneg) or (_is_finite_number(mb) and float(mb) >= 0.0)
+            if len(se_signals) >= min_sig and mb_ok:
+                evidence_ok = True
+                report["evidence_mode"] = "stage_e_graduation_evidence"
+                report["stage_e_signals"] = se_signals
+            else:
+                report["reasons"].append(
+                    "BLOCKED: Stage-A node '{}' delta={:+.5f} (val={}, baseline={}) did not meet stage_a_min_gain={}, "
+                    "lacks qualifying slice_evidence within tolerance, has no scaling_evidence, and Stage-E signals={} "
+                    "(macro_bacc={}) do not meet graduation policy (min_signals={}, require_nonnegative_primary={}).".format(
+                        support_id, delta, val, base_val, min_gain, se_signals, mb, min_sig, need_nonneg
+                    )
+                )
         else:
             report["reasons"].append(
                 "BLOCKED: Stage-A node '{}' delta={:+.5f} (val={}, baseline={}) did not meet stage_a_min_gain={}, "
@@ -971,13 +1028,13 @@ def check_stage_b_gate(
                     support_id, delta, val, base_val, min_gain
                 )
             )
-    elif isinstance(val, (int, float)) and base_val is None:
+    elif _is_finite_number(val) and not _is_finite_number(base_val):
         report["reasons"].append(
             "BLOCKED: No Stage-A baseline metric recorded yet. Complete baseline_stage_a before promoting to Stage-B."
         )
     else:
         report["reasons"].append(
-            "BLOCKED: Stage-A node '{}' is missing primary metric '{}'.".format(
+            "BLOCKED: Stage-A node '{}' is missing finite primary metric '{}'.".format(
                 support_id, primary_key
             )
         )
@@ -1099,7 +1156,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         "github_repo": (args.github_repo or "").strip(),
         "github_tracking_branch": args.tracking_branch,
     }
-    spec["scheduling"] = policy.resolve_scheduling_config(spec, meta=meta)
+    spec["scheduling"] = {
+        k: v
+        for k, v in policy.resolve_scheduling_config(spec, meta=meta).items()
+        if k != "explore_gpu_reserve_effective"
+    }
+    if "stage_b_suites" in meta:
+        spec["stage_b_suites"] = [e["raw"] for e in policy.parse_suite_entries(meta.get("stage_b_suites"))]
+    if "stage_c_blind_suites" in meta:
+        spec["stage_c_blind_suites"] = [e["raw"] for e in policy.parse_suite_entries(meta.get("stage_c_blind_suites"))]
 
     tree = {
         "schema_version": 2,
@@ -1717,12 +1782,21 @@ def cmd_record_review(args: argparse.Namespace) -> int:
             )
             return 2
 
-    # Active Focus WIP Cap (M) Guard: bound concurrent INCUBATE / DEEPEN lineages
+    # Active Focus WIP Cap (M) Guard: bound concurrent INCUBATE / DEEPEN lineages.
+    # Upgrading an existing focus lineage or graduating a candidate to Stage-B drains exploration rather than adding WIP.
     if verdict in ("INCUBATE", "DEEPEN") and not getattr(args, "allow_wip_overflow", False):
         sched_now = policy.analyze_scheduling_state(tree, spec, wave_num, max_gpus=1, sched_cfg=sched_cfg)
-        lineage_root = (node.get("incubation_root") or args.node_id) if verdict == "INCUBATE" else args.node_id
+        lineage_root = node.get("incubation_root") or args.node_id
         existing_roots = {x["root"] for x in sched_now["active_focus_lineages"]}
-        if lineage_root not in existing_roots and sched_now["focus_full"]:
+        is_stage_b_graduation = (
+            verdict == "DEEPEN"
+            and bool(args.approve_stage_b)
+            and (
+                args.node_id in set(sched_now.get("graduation_ready_ids") or [])
+                or int(sched_now.get("stage_b_slots_remaining", 0) or 0) > 0
+            )
+        )
+        if not is_stage_b_graduation and lineage_root not in existing_roots and sched_now["focus_full"]:
             active_desc = ", ".join(
                 "{}({} wait={}w)".format(x["root"], x["verdict"], x["wait_waves"])
                 for x in sched_now["active_focus_lineages"]
@@ -1762,6 +1836,9 @@ def cmd_record_review(args: argparse.Namespace) -> int:
     node["approve_stage_b"] = bool(args.approve_stage_b and verdict == "DEEPEN")
     if verdict in ("INCUBATE", "DEEPEN"):
         node["approved_wave"] = wave_num
+    reject_grad_reason = (getattr(args, "reject_graduation_reason", "") or "").strip()
+    if reject_grad_reason:
+        node["graduation_rejected_reason"] = reject_grad_reason
     if pareto_override_reason:
         node["pareto_override_reason"] = pareto_override_reason
     if fidelity_ok:
@@ -1797,8 +1874,12 @@ def cmd_record_review(args: argparse.Namespace) -> int:
             node["park_priority"] = 3.0
     elif verdict == "REFRAME":
         node["status"] = "reframe_alert"
-    elif verdict == "DEEPEN" and args.mark_milestone:
-        node["status"] = "milestone"
+    elif verdict == "DEEPEN":
+        node.pop("graduation_rejected_reason", None)
+        if args.mark_milestone:
+            node["status"] = "milestone"
+        elif node.get("status") in ("parked", "revisiting", "evicted_from_reserve") and node.get("metrics"):
+            node["status"] = "completed"
     node["updated_at"] = now_iso()
 
     if verdict == "PARK":
@@ -1862,6 +1943,8 @@ def cmd_record_review(args: argparse.Namespace) -> int:
     }
     if pareto_override_reason:
         review_entry["pareto_override_reason"] = pareto_override_reason
+    if reject_grad_reason:
+        review_entry["graduation_rejected_reason"] = reject_grad_reason
     tree.setdefault("reviews", []).append(review_entry)
     tree["updated_at"] = now_iso()
     bridge.write_json_atomic(paths["tree"], tree)
@@ -1981,6 +2064,11 @@ def cmd_switch_mode(args):
         print("Confirm the selected mode and validate the new charter", file=sys.stderr)
         return 2
     updated = dict(spec, **policy.contract(meta, spec, now_iso(), args.after_wave))
+    updated["scheduling"] = {
+        k: v
+        for k, v in policy.resolve_scheduling_config(updated, meta=meta).items()
+        if k != "explore_gpu_reserve_effective"
+    }
     result = validate_mission_text(charter, bridge=br, spec=updated, strict=True)
     if (not result["ok"] or not verify_eval_locks(br, spec)[0] or
             meta.get("project_dir") != spec["project_dir"] or meta.get("repo_dir") != spec["repo_dir"]):
@@ -2055,12 +2143,12 @@ def cmd_check_stage_b(args: argparse.Namespace) -> int:
     return 0 if passed else 2
 
 
-def focus_for_wave(tree, runtime, focus_ids):
-    """Limit historical rows only. Baselines, live evidence and guards stay visible."""
+def focus_for_wave(tree, runtime, focus_ids, extra_ids=None):
+    """Limit historical rows only. Baselines, live evidence, graduation candidates and guards stay visible."""
     nodes = tree.get("nodes", {})
     reviews = tree.get("reviews", [])
     wave = int(runtime.get("wave", 0))
-    keep = set(focus_ids) | set(runtime.get("active_node_ids") or [])
+    keep = set(focus_ids) | set(runtime.get("active_node_ids") or []) | set(extra_ids or ())
     keep.update(r.get("node_id") for r in reviews[-6:])
     keep.update(r.get("node_id") for r in reviews if int(r.get("wave") or 0) >= wave)
     keep.update(list(nodes)[-5:])
@@ -2121,8 +2209,23 @@ def format_summary_text(
         "- **Baselines**: Stage-A=`{}` | Stage-B=`{}`".format(base_a, base_b),
     ]
 
+    sched_cfg = policy.resolve_scheduling_config(spec)
+    eff_gpus = int(max_gpus) if max_gpus is not None else int(spec.get("max_gpus") or 1)
+    sched_state = policy.analyze_scheduling_state(
+        tree,
+        spec,
+        int(runtime.get("wave", 0) or 0) + 1,
+        max_gpus=eff_gpus,
+        sched_cfg=sched_cfg,
+    )
+    extra_focus_ids = (
+        set(sched_state.get("starved_p0") or [])
+        | set(sched_state.get("graduation_ready_ids") or [])
+        | set(sched_state.get("stage_b_pending") or [])
+        | {x["root"] for x in (sched_state.get("active_focus_lineages") or [])}
+    )
     focused = focus_ids is not None
-    keep = focus_for_wave(tree, runtime, focus_ids) if focused else None
+    keep = focus_for_wave(tree, runtime, focus_ids, extra_ids=extra_focus_ids) if focused else None
     if focused:
         lines.append("Focused history {}/{} nodes. Active IDs, slice winners and reserve computed on full tree. "
                      "Check omitted evidence in .autoresearch/tree.json before deciding or repeating work.".format(
@@ -2204,15 +2307,6 @@ def format_summary_text(
     # Lazy Reserve Pool rendering: hidden while active frontier still has live work!
     active_frontier = get_active_frontier_nodes(tree)
     parked_nodes = get_reserve_pool_nodes(tree)
-    sched_cfg = policy.resolve_scheduling_config(spec)
-    eff_gpus = int(max_gpus) if max_gpus is not None else int(spec.get("max_gpus") or 1)
-    sched_state = policy.analyze_scheduling_state(
-        tree,
-        spec,
-        int(runtime.get("wave", 0) or 0) + 1,
-        max_gpus=eff_gpus,
-        sched_cfg=sched_cfg,
-    )
     lines.append("")
     lines.append("## Scheduling & Governance Status")
     focus_items = [
@@ -2239,10 +2333,38 @@ def format_summary_text(
                 sched_state["max_active_focus"],
             )
         )
-    if sched_state["starved_p0"]:
+    if sched_state.get("starved_p0"):
         lines.append(
             "- **P0 STARVED (MUST DISPATCH NEXT)**: `{}` (waited >= {} waves)".format(
                 ", ".join(sched_state["starved_p0"]), sched_state["max_wait_waves"]
+            )
+        )
+    if sched_state.get("graduation_ready"):
+        g_desc = [
+            "{}(root={}, {} | slots={}/{})".format(
+                g["node_id"],
+                g["root"],
+                g["reason"],
+                sched_state.get("stage_b_slots_remaining", 0),
+                sched_state.get("max_stage_b_candidates", 4),
+            )
+            for g in sched_state["graduation_ready"]
+        ]
+        lines.append(
+            "- **Graduation Ready (Must Review for Stage-B)**: {}".format("; ".join(g_desc))
+        )
+    if sched_state.get("stage_b_pending"):
+        lines.append(
+            "- **Stage-B Approved Pending Execution**: `{}`".format(
+                ", ".join(sched_state["stage_b_pending"])
+            )
+        )
+    b_suite_names = [e["name"] for e in policy.parse_suite_entries(spec.get("stage_b_suites"))]
+    c_suite_names = [e["name"] for e in policy.parse_suite_entries(spec.get("stage_c_blind_suites"))]
+    if b_suite_names or c_suite_names:
+        lines.append(
+            "- **Authorized Validation Suites**: Stage-B=`{}` | Stage-C(Blind)=`{}`".format(
+                b_suite_names, c_suite_names
             )
         )
     lines.append(
@@ -2361,6 +2483,15 @@ def build_mission_digest(bridge: NASBridge, paths: Dict[str, str], max_chars: in
                 meta.get("run_cmd_template", ""),
             )
         )
+        b_suites = [e["name"] for e in policy.parse_suite_entries(meta.get("stage_b_suites"))]
+        c_suites = [e["name"] for e in policy.parse_suite_entries(meta.get("stage_c_blind_suites"))]
+        if b_suites or c_suites:
+            chunks.append(
+                "- Stage-B Suites: `{}` | Stage-C Blind Suites: `{}`".format(
+                    ", ".join(b_suites) or "none",
+                    ", ".join(c_suites) or "none",
+                )
+            )
     sections = _extract_markdown_sections(body)
     for label, kws, cap in (
         ("Problem", ("论文定位", "科学问题", "痛点", "problem"), 420),
@@ -3157,7 +3288,7 @@ def validate_mission_text(
             add_yellow(
                 pname,
                 "`{}` (`{}`) 路径中未包含 `nas`，请确认其确实位于共享 NAS 挂载点。".format(pname, pval),
-                "默认控制节点 `gpu-controller` 的 NAS 根目录为 `/mnt/nas`。",
+                "默认控制节点 `gpu-ctrl` 的 NAS 根目录为 `/mnt/nas`。",
             )
 
     if not dataset_nas_path:
@@ -3184,7 +3315,7 @@ def validate_mission_text(
         add_red(
             "conda_env",
             "缺少远端运行环境 `conda_env`。",
-            "填写 `gpu-controller`/集群上的 Conda 环境名（如 `base`、`torch2`；无需切换环境可填 `system`）。",
+            "填写 `gpu-ctrl`/集群上的 Conda 环境名（如 `base`、`torch2`；无需切换环境可填 `system`）。",
         )
     if not run_cmd_template:
         add_red(
@@ -3287,6 +3418,102 @@ def validate_mission_text(
     for sf, smsg, ssug in policy.validate_scheduling_meta(meta, max_gpus=max_gpus):
         add_red(sf, smsg, ssug)
 
+    # 4b. Paper Benchmark Validation Suites (Stage-B public suites vs. Stage-C one-shot blind suites)
+    stage_b_suites = policy.parse_suite_entries(meta.get("stage_b_suites"))
+    stage_c_suites = policy.parse_suite_entries(meta.get("stage_c_blind_suites"))
+    dev_cf = {d.strip().casefold() for d in _as_str_list(meta.get("development_domains"))}
+    used_dev_cf = {d.strip().casefold() for d in _as_str_list((spec or {}).get("used_development_domains"))}
+    conf_cf = {d.strip().casefold() for d in _as_str_list(meta.get("confirmation_domains"))}
+
+    seen_b = set()
+    seen_c = set()
+    for field_name, suites_list, seen_set in (
+        ("stage_b_suites", stage_b_suites, seen_b),
+        ("stage_c_blind_suites", stage_c_suites, seen_c),
+    ):
+        for entry in suites_list:
+            sname = entry["name"]
+            spath = entry["path"]
+            scf = sname.casefold()
+            if not sname:
+                add_red(
+                    "frontmatter.{}".format(field_name),
+                    "`{}` 存在空套件名称条目: `{}`。".format(field_name, entry["raw"]),
+                    "请使用格式 `name | /abs/nas/path | description`。",
+                )
+                continue
+            if scf in seen_set:
+                add_red(
+                    "frontmatter.{}".format(field_name),
+                    "`{}` 中存在重复套件名称 `{}`。".format(field_name, sname),
+                    "请去重或为不同套件指定唯一名称。",
+                )
+            seen_set.add(scf)
+            if spath and spath.lower() not in ("in-repo", "none"):
+                if _is_forbidden_local_path(spath):
+                    add_red(
+                        "frontmatter.{}".format(field_name),
+                        "`{}` 套件 `{}` 指向本地 Mac 或临时目录 (`{}`)，违反 100% NAS 持久化红线！".format(
+                            field_name, sname, spath
+                        ),
+                        "请改为共享 NAS 绝对路径（如 `/mnt/nas/...`）。",
+                    )
+                elif not spath.startswith("/"):
+                    add_red(
+                        "frontmatter.{}".format(field_name),
+                        "`{}` 套件 `{}` 路径不是绝对路径: `{}`。".format(field_name, sname, spath),
+                        "请填写 NAS 绝对路径，或若是仓内脚本则填 `in-repo`。",
+                    )
+
+    bc_overlap = sorted(seen_b & seen_c)
+    if bc_overlap:
+        add_red(
+            "stage_c_blind_suites",
+            "`stage_b_suites` 与 `stage_c_blind_suites` 存在重叠套件: {}（会破坏盲测隔离！）。".format(", ".join(bc_overlap)),
+            "同一基准只能属于 Stage-B 或 Stage-C 其中之一，请移除重叠项。",
+        )
+    c_dev_overlap = sorted(seen_c & (dev_cf | used_dev_cf))
+    if c_dev_overlap:
+        add_red(
+            "stage_c_blind_suites",
+            "`stage_c_blind_suites` 与已用开发域重叠: {}（已开发数据不可再标作盲测！）。".format(", ".join(c_dev_overlap)),
+            "请将其移至 `stage_b_suites` 或替换为真正未接触过的全新盲测基准。",
+        )
+    b_conf_overlap = sorted(seen_b & conf_cf)
+    if b_conf_overlap:
+        add_red(
+            "stage_b_suites",
+            "`stage_b_suites` 与 `confirmation_domains` 重叠: {}（确认域仅限 Stage-C 一次性盲测！）。".format(", ".join(b_conf_overlap)),
+            "请将其移至 `stage_c_blind_suites` 或从 `confirmation_domains` 移除。",
+        )
+
+    # Check contradiction between external suite paths and blanket body bans
+    proj_norm = project_dir.rstrip("/")
+    external_suites = [
+        e["name"]
+        for e in (stage_b_suites + stage_c_suites)
+        if e["path"].startswith("/")
+        and proj_norm
+        and not (e["path"] == proj_norm or e["path"].startswith(proj_norm + "/"))
+    ]
+    if external_suites:
+        ban_re = re.compile(
+            r"(禁止读取其他项目|不得读取其他项目|Never read other research projects|未授权.*使用新数据)",
+            re.IGNORECASE,
+        )
+        exempt_re = re.compile(
+            r"(stage_b_suites|stage_c_blind_suites|除.*授权|except.*authorized|豁免)",
+            re.IGNORECASE,
+        )
+        if ban_re.search(body_non_quote) and not exempt_re.search(body_non_quote):
+            add_red(
+                "consistency.suite_boundary",
+                "任务书声明了项目外 NAS 验收套件 {}，但正文含「禁止读取其他项目/未授权使用新数据」一刀切禁令且未写明豁免条款！".format(
+                    external_suites
+                ),
+                "请在正文第 5 节显式写明豁免：除任务书 `stage_b_suites` / `stage_c_blind_suites` 明确授权的只读路径外，禁止读取其他项目或回喂调参。",
+            )
+
     # 5. Body semantic checks (Scientific problem, Stage-A/B, Yellow CCF-A quality checks)
     sections = _extract_markdown_sections(body)
     problem_sec = _find_section_text(sections, ("论文定位", "科学问题", "痛点", "problem", "objective"))
@@ -3347,6 +3574,37 @@ def validate_mission_text(
             "body.boundaries",
             "未明确「不接受的伪创新」或「禁止触碰/资源上限边界」。",
             "建议写明禁区（如禁靠换大骨干/外部数据刷点、推理延迟/显存上限、禁止修改的模块）。",
+        )
+
+    if not stage_b_suites:
+        single_only = bool(
+            re.search(
+                r"(仅主数据集|仅源域|无额外外部主表|single dataset only|no external benchmark)",
+                stage_sec,
+                re.IGNORECASE,
+            )
+        )
+        if not single_only:
+            add_yellow(
+                "stage_b_suites",
+                "未配置 `stage_b_suites`（论文主表 / 系统消融 / 跨基准验收套件）。",
+                "若你的 CCF-A 论文需要自动跑完整外域主表、跨基准表或消融表，请显式列出 `stage_b_suites`（格式 `name | /abs/nas/path | desc`），否则 Agent 不会自行访问未授权基准；若确实仅主数据集，请在 Stage-B 口径中写明「仅主数据集」。",
+            )
+    elif (
+        "graduation_min_signals" not in meta
+        and not re.search(r"(毕业|graduation|晋升)", body_non_quote, re.IGNORECASE)
+    ):
+        add_yellow(
+            "graduation_policy",
+            "已配置 `stage_b_suites`，但未显式说明候选毕业晋升判据。",
+            "将默认启用 `graduation_min_signals=2`、`graduation_require_nonnegative_primary=true`、`max_stage_b_per_lineage=1`、`max_stage_b_candidates=4`；如需自定义请在顶部 frontmatter 覆盖。",
+        )
+
+    if str(meta.get("research_mode") or "") == "aggressive" and not _as_str_list(meta.get("confirmation_domains")) and not stage_c_suites:
+        add_yellow(
+            "stage_c_blind_suites",
+            "`aggressive` 模式下未配置 `confirmation_domains` 与 `stage_c_blind_suites`。",
+            "本次任务将仅产出开发域与 Stage-B 验证结果，不会触发 Stage-C 一次性盲测确认；如需终测请显式声明。",
         )
 
     if history_sec:
@@ -3432,7 +3690,7 @@ def validate_mission_text(
                 add_yellow(
                     "preflight.repo_dir",
                     "NAS 实机预检：代码仓目录 `{}` 尚未存在。".format(repo_dir),
-                    "请先在 NAS (`gpu-controller`) 上创建或克隆代码仓后再启动正式实验。",
+                    "请先在 NAS (`gpu-ctrl`) 上创建或克隆代码仓后再启动正式实验。",
                 )
             else:
                 for ef in eval_files:
@@ -3461,6 +3719,22 @@ def validate_mission_text(
                     "请确认路径拼写无误，或在首波实验前将数据集落到该 NAS 路径。",
                 )
 
+        for field_name, suites_list in (
+            ("stage_b_suites", stage_b_suites),
+            ("stage_c_blind_suites", stage_c_suites),
+        ):
+            for entry in suites_list:
+                sp = entry["path"]
+                if sp and sp.startswith("/") and not _is_forbidden_local_path(sp):
+                    sp_exists = bridge.exists(sp)
+                    preflight.append({"check": field_name, "name": entry["name"], "path": sp, "exists": sp_exists})
+                    if not sp_exists:
+                        add_yellow(
+                            "preflight.{}".format(field_name),
+                            "NAS 实机预检：`{}` 套件 `{}` 路径 `{}` 尚未存在。".format(field_name, entry["name"], sp),
+                            "请核对路径拼写，或在进入 Stage-B/C 前确认该只读 NAS 目录已挂载。",
+                        )
+
         if conda_env and conda_env.lower() not in ("base", "system", "none"):
             env_res = bridge.run_shell(
                 "if [ -d \"$HOME/miniconda3/envs/\"{e} ] || [ -d \"/data/$USER/miniconda3/envs/\"{e} ] || "
@@ -3476,7 +3750,7 @@ def validate_mission_text(
                 add_yellow(
                     "preflight.conda_env",
                     "实机预检：在当前控制节点未检测到名为 `{}` 的 Conda 环境。".format(conda_env),
-                    "请确认环境名拼写，或在执行机上提前建好该环境（也可在 `gpu-controller` 用 `conda env list` 核对）。",
+                    "请确认环境名拼写，或在执行机上提前建好该环境（也可在 `gpu-ctrl` 用 `conda env list` 核对）。",
                 )
 
     sched_cfg = policy.resolve_scheduling_config(spec=spec, daemon_args=daemon_args, meta=meta)
@@ -3486,7 +3760,7 @@ def validate_mission_text(
     ok = (len(red) == 0) and ((not strict) or (len(yellow) == 0))
     status = "FAIL" if not ok else ("PASS_WITH_WARNINGS" if yellow else "PASS")
     parsed_summary = {
-        "control_server": str(meta.get("control_server") or "gpu-controller").strip(),
+        "control_server": str(meta.get("control_server") or "gpu-ctrl").strip(),
         "project_dir": project_dir,
         "repo_dir": repo_dir,
         "dataset_nas_path": dataset_nas_path,
@@ -3504,7 +3778,9 @@ def validate_mission_text(
         "profile": profile,
         "reasoning_effort": reasoning_effort,
         "model": str(meta.get("model") if "model" in meta else "gpt-6.3-astra").strip(),
-        "service_tier": str(meta.get("service_tier") if "service_tier" in meta else "priority").strip(),
+        "service_tier": str(meta.get("service_tier") if "service_tier" in meta else "").strip(),
+        "stage_b_suites": [e["raw"] for e in stage_b_suites],
+        "stage_c_blind_suites": [e["raw"] for e in stage_c_suites],
         "scheduling": sched_cfg,
     }
     return {
@@ -3854,6 +4130,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev.add_argument("--park-priority", type=float, default=None, help="Priority score (1-5) for Reserve Pool ranking")
     sp_rev.add_argument("--reserve-capacity", type=int, default=None, help="Override Reserve Pool capacity (default from policy/spec: 8)")
     sp_rev.add_argument("--pareto-override-reason", default="", help="Required to override Pareto Protection Gate on KILL")
+    sp_rev.add_argument("--reject-graduation-reason", default="", help="Explicit reason when declining to graduate a graduation_ready candidate to Stage-B")
     sp_rev.add_argument("--allow-wip-overflow", action="store_true", help="Explicitly override Active Focus WIP cap (M)")
     sp_rev.add_argument("--scores-json", default="{}")
     sp_rev.add_argument("--rationale", required=True)

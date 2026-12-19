@@ -10,6 +10,10 @@
     "explore_gpu_reserve": "auto",
     "new_family_cadence": 4,
     "pareto_protection": true,
-    "batch_fill_gpus": true
+    "batch_fill_gpus": true,
+    "graduation_min_signals": 2,
+    "graduation_require_nonnegative_primary": true,
+    "max_stage_b_per_lineage": 1,
+    "max_stage_b_candidates": 4
   }
 }

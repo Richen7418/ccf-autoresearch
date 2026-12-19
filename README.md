@@ -1,4 +1,4 @@
-# ccf-autoresearch (`v1.1.1`)
+# ccf-autoresearch (`v1.1.2`)
 
 **CCF-A 顶会级自主科研迭代 Skill（CV / Multimodal / ML Algorithms）**  
 *An event-driven, zero-token-wait autonomous research & HITL workbench skill for Codex CLI targeting CCF-A venues (CVPR, ICCV, ECCV, NeurIPS, ICML, ICLR, AAAI, TPAMI, ACM MM).*
@@ -18,6 +18,11 @@
   - **不人为截断 Epoch**：通过缩小问题宽度做 Stage-A，并监测常规延迟提升与静默预顿悟（Silent Pre-Grokking）信号，优先 `EXTEND` 而非误杀。
   - **Tier-1 原生超参校准 vs. 禁止无原则堆 Trick**，支持协同机制对 `(A+B)`、Pre-Kill Fidelity 保真门禁、Per-Slice Champions 跨分支综合、Serendipity 意外发现保护（`REFRAME`）。
 - **双研究模式与预算治理（`conservative` / `aggressive` + `policies/`）**：每次启动新项目显式确认**保守模式**（经典 7 路裁决 + 严格逐级晋升）或**激进模式**（增设 Stage-E 低成本冻结快筛、`EXPLORE`/`INCUBATE` 与一次性 Stage-C 独立确认域）；配套 L0/L1/L2 分级规划器（`scripts/research_planner.py`）与同角色有界会话复用（`--role-context`，`scripts/role_context.py`）。
+- **候选毕业晋升门禁与多表论文验收套件体检（`v1.1.2` 新增）**：
+  - **为什么升级**：在长期探索中，成熟且跨域显著领先的 `INCUBATE` 谱系容易因缺乏毕业通道而永久卡死在 Stage-A、同时任务书漏配跨基准/消融表或与“禁读外部项目”条款冲突会导致论文主表无人执行，且候选池仅按源域淘汰会误踢跨域冠军。
+  - **毕业门禁（`graduation_policy`）**：默认 `graduation_min_signals=2`、`graduation_require_nonnegative_primary=true`、`max_stage_b_per_lineage=1`、`max_stage_b_candidates=4`，成熟前沿谱系自动上浮 `graduation_ready`，强制 Critic 裁决 `DEEPEN --approve-stage-b` 或 `--reject-graduation-reason`；
+  - **任务书多表校验（`stage_b_suites` / `stage_c_blind_suites`）**：`validate-mission` 自动拦截盲测重叠、外部路径与正文禁令冲突（红灯），并在漏配验收表或缺少盲测计划时给出黄灯提醒，同时展示在启动参数确认表；
+  - **Stage-E Pareto 驱逐修复与 10 项审计加固**：候选池支配比较纳入 Stage-E 指标且保护 `graduation_ready` 永不被驱逐；修复 `DEEPEN` 状态恢复、WIP 误拦毕业、`focus_for_wave` 遮蔽、Stage-B 卡片与 `service_tier` 默认值等问题。
 - **Pareto 保护、防饿死调度与多卡同波批量填槽（`v1.1.1` 新增）**：
   - **在研谱系上限（`M=3`）+ 老项目 WIP 过渡期**：限制并发 `INCUBATE`/`DEEPEN` 谱系数防“同时挖多坑烂尾”，超额老项目平滑过渡（只出不进）；
   - **老化 P0 抢占（`W_max=2`）**：获批方向连续等待 `>= 2` 波自动升格为 `starved_p0` 强制抢占，绝不因排队或耗时不匹配被饿死；
@@ -82,6 +87,7 @@ ccf-autoresearch/
 │   ├── test_predispatch.py           # 派发前无提交回执与同波恢复单测
 │   ├── test_role_context.py          # 四档推理路由、焦点摘要与同角色上下文轮换单测
 │   ├── test_scheduling_governance.py # WIP 上限/过渡期、P0 老化、Pareto 保护与确认表单测
+│   ├── test_graduation_and_suites.py # 毕业晋升门禁、多表校验、Stage-E Pareto 驱逐与 Stage-B 路由单测
 │   └── test_web_ui_hitl.py           # Web UI 鉴权、HITL 闭环与批量翻译缓存单测
 └── examples/
     └── cluster.example.json          # GPU 集群与 NAS 配置示例（无隐私信息）
@@ -225,6 +231,19 @@ python3 ~/.codex/skills/ccf-autoresearch/scripts/web_ui.py --projects-root /mnt/
 ---
 
 ## 更新日志 / Changelog
+
+### `v1.1.2`
+- **更新原因**：解决长期自主科研中「已发现高潜力候选但永远停留在 Stage-A、迟迟不跑论文主表/消融表/跨基准表」的结构性缺口，并防止候选池驱逐逻辑误踢跨域前沿节点。
+- **毕业晋升门禁（`graduation_policy`）**：
+  - 新增 `evaluate_graduation_candidates()`，默认 `graduation_min_signals=2`、`graduation_require_nonnegative_primary=true`、`max_stage_b_per_lineage=1`、`max_stage_b_candidates=4`；
+  - 成熟且保真通过的领先谱系自动上浮为 `graduation_ready`，强制唤醒完整 `critic` 作出 `DEEPEN --approve-stage-b` 或 `--reject-graduation-reason` 裁决；
+  - `check-stage-b` 在 `aggressive` 模式下新增 `stage_e_graduation_evidence` 合规晋升通道；`Stage-B` 套件完成后若配置了 `stage_c_blind_suites`，由 Critic 触发 `REFRAME` 暂停并发邮件请示人工确认后再执行一次性盲测。
+- **任务书「论文验收套件」红/黄灯体检（`stage_b_suites` / `stage_c_blind_suites`）**：
+  - 支持在 YAML frontmatter 声明只读 `stage_b_suites`（主表/消融/跨基准，禁回喂调参）与 `stage_c_blind_suites`（一次性盲测确认表）；
+  - `validate-mission` 新增重叠/重复/本地路径/项目外路径与正文一刀切禁令矛盾（红灯），及漏配验收表或缺少盲测计划提醒（黄灯），并在 `spec.json` 持久化、在「启动参数确认表」中完整展示。
+- **10 项全量审计修复**：
+  - 修复 `_is_strictly_dominated()` 忽略 Stage-E 指标误驱逐跨域冠军的问题，且 `graduation_ready` 节点永不被驱逐；
+  - 修复 `se_pareto` 前沿计算未排除被拒/剪枝节点、WIP 上限 `M` 误拦 `DEEPEN` 毕业、晋升 `parked`/`revisiting`/`evicted_from_reserve` 不恢复 `status`、`focus_for_wave` 遮蔽关键候选、`research_planner.py` 不支持 Stage `"B"` 卡片、`choose_critic_stage` 降级毕业评审、`validate_mission_text` 默认 `service_tier` 误设为 `priority`、`--final-review-only` 漏传 `max_gpus` 与 `advisory_prompt` 花括号/文案冲突；新增 `tests/test_graduation_and_suites.py` 单测套件。
 
 ### `v1.1.1`
 - **双研究模式与分级规划治理（`policies/`, `scripts/research_policy.py`, `scripts/research_planner.py`, `scripts/role_context.py`, `scripts/usage_report.py`）**：

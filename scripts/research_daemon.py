@@ -100,7 +100,7 @@ EFFORT_CEILING_CACHE = {}  # type: Dict[Tuple[str, str], str]
 
 
 def resolve_codex_bin() -> str:
-    """Locate `codex` binary even in non-interactive shells on gpu-controller (~/.local/bin/codex)."""
+    """Locate `codex` binary even in non-interactive shells on gpu-ctrl (~/.local/bin/codex)."""
     found = shutil.which("codex")
     if found:
         return found
@@ -122,7 +122,7 @@ def is_current_host(server_cfg: Dict[str, Any]) -> bool:
     ssh_host = str(server_cfg.get("ssh_host") or "").lower()
     if host and (host == name or host == ssh_host):
         return True
-    # Match common naming like hostname `host-01` vs server name `gpu-controller`
+    # Match common naming like hostname `host-01` vs server name `gpu-ctrl`
     if "-" in name and host.endswith("-" + name.split("-")[-1]):
         return True
     return False
@@ -216,7 +216,7 @@ def prepare_runtime_paths(
     """Resolve script/reference paths and CLI flags valid inside the target Codex runtime."""
     if args.codex_mode == "remote":
         # Mirror tiny skill (~60 KB) onto NAS; prefer the remote host's own remote_gpu.py if installed
-        # so server-specific optimizations (e.g. gpu-controller local bypass / admission locks) are preserved!
+        # so server-specific optimizations (e.g. gpu-ctrl local bypass / admission locks) are preserved!
         nas_skill_dir = posixpath.join(paths["root"], "skill_runtime")
         nas_rgo_dir = posixpath.join(paths["root"], "rgo_runtime")
         remote_rgo_path = posixpath.join(nas_rgo_dir, "remote_gpu.py")
@@ -664,6 +664,9 @@ def build_critic_prompt(
     max_gpus: int = 1,
     sched_cfg: Optional[Dict[str, Any]] = None,
     research_mode: str = "conservative",
+    graduation_ready: Optional[List[Dict[str, Any]]] = None,
+    stage_b_suites: Optional[List[str]] = None,
+    stage_c_blind_suites: Optional[List[str]] = None,
 ) -> str:
     run_ids = [r.get("run_id", "") for r in completed_runs if r.get("run_id")]
     inlined_evidence = evidence_packet or "(no new runs; review unreviewed nodes in tree)"
@@ -702,6 +705,21 @@ def build_critic_prompt(
             )
         )
 
+    grad_rule = ""
+    if graduation_ready or stage_b_suites or stage_c_blind_suites:
+        g_ids = [g.get("node_id") for g in (graduation_ready or []) if g.get("node_id")]
+        b_names = [e["name"] for e in policy.parse_suite_entries(stage_b_suites or [])]
+        c_names = [e["name"] for e in policy.parse_suite_entries(stage_c_blind_suites or [])]
+        grad_rule = (
+            "   - **Graduation Gate & Paper Validation Suites**: "
+            "graduation_ready=`{g_ids}` | stage_b_suites=`{b_names}` | stage_c_blind_suites=`{c_names}`. "
+            "For EVERY node in `graduation_ready`, you MUST issue an explicit graduation verdict in THIS turn: "
+            "either `DEEPEN --approve-stage-b` (authorizing frozen read-only execution of `stage_b_suites`, zero feedback tuning) "
+            "OR explicitly decline with `--reject-graduation-reason \"...\"` (never silently leave leading spent lineages stalled!). "
+            "Once authorized `stage_b_suites` finish and `stage_c_blind_suites` are configured, issue `REFRAME` on the winning Stage-B node "
+            "to pause and trigger self-email human confirmation BEFORE any one-shot Stage-C blind evaluation.\n"
+        ).format(g_ids=g_ids, b_names=b_names, c_names=c_names)
+
     body = (
         "You are the INDEPENDENT CCF-A AREA CHAIR CRITIC for Wave {wave:03d}.{light_note}\n"
         "You have ZERO sunk-cost attachment to previous code edits. Do NOT edit repo code and do NOT dispatch GPU jobs.\n"
@@ -724,6 +742,7 @@ def build_critic_prompt(
         "   - **Pre-Kill Fidelity Gate**: NEVER `KILL` a Tier-1 node without `--fidelity-verified` confirming bug-free "
         "gradients/loss scale & native hyperparam sanity; otherwise issue `DIAGNOSE` first.\n"
         "{pareto_rule}"
+        "{grad_rule}"
         "{batch_rule}"
         "   - **Cross-Branch Synthesis**: Check Per-Slice Champions before `PIVOT`; suggest `A x B` synthesis if complementary.\n"
         "   - **Serendipity Alert**: Major unexpected secondary-axis breakthrough or universal SOTA flaw -> issue `REFRAME`.\n"
@@ -757,6 +776,7 @@ def build_critic_prompt(
         run_ids=", ".join(run_ids) if run_ids else "(none)",
         evidence=inlined_evidence,
         pareto_rule=pareto_rule,
+        grad_rule=grad_rule,
         batch_rule=batch_rule,
         res_cap=res_cap,
         max_rev=max_rev,
@@ -943,7 +963,9 @@ def build_builder_prompt(
         "- On Reserve Pool reopen (only when active frontier exhausted or Critic approved): call "
         "`python3 {state_script} reopen-node {state_flags} --node-id <id> --rationale '...'` first.\n"
         "- On Stage-B `DEEPEN`: MUST pass `python3 {state_script} check-stage-b {state_flags} --node-id <stage_a_id>` "
-        "and include a paired `baseline_stage_b` (`--stage B --is-baseline`) if not yet recorded.\n"
+        "and include a paired `baseline_stage_b` (`--stage B --is-baseline`) if not yet recorded. "
+        "Execute ALL authorized `stage_b_suites` with frozen method parameters (strictly read-only; NEVER feed Stage-B results back into tuning/selection). "
+        "NEVER access or run `stage_c_blind_suites` until `check-stage-c` passes with user-confirmed `confirmation.json`.\n"
         "- Pre-register every new node via `python3 {state_script} add-node {state_flags} ...` (supports "
         "`--coupled-components` for co-dependent `(A+B)` and `--calibration-bracket` for native Tier-1 calibration; "
         "set `job_id` in `jobs.json` equal to `node_id` so 0-token auto-ingest matches results cleanly!). "
@@ -1478,7 +1500,7 @@ def poll_any_active_run(
             return rid, notify_mode, 0, ev, json.dumps(ev)
         return rid, notify_mode, res.returncode, parsed, (res.stdout or res.stderr)
 
-    # Always load cluster config so cross-server jobs (e.g. daemon on gpu-controller monitoring gpu-worker)
+    # Always load cluster config so cross-server jobs (e.g. daemon on gpu-ctrl monitoring gpu-worker)
     # get accurate per-server GPU utilization over SSH, while same-host jobs probe locally!
     server_map = {}  # type: Dict[str, Dict[str, Any]]
     ssh_options = {}  # type: Dict[str, Any]
@@ -1844,7 +1866,7 @@ def _main_core(emit_ref: List[Any]) -> int:
     p.add_argument(
         "--server",
         default=DEFAULT_CONTROL_SERVER if sys.platform == "darwin" else None,
-        help="Control server from cluster.json (defaults to 'gpu-controller' when invoked from macOS).",
+        help="Control server from cluster.json (defaults to 'gpu-ctrl' when invoked from macOS).",
     )
     p.add_argument("--config", help="Optional cluster.json path")
     p.add_argument("--local", action="store_true", help="Force direct local NAS access")
@@ -1853,8 +1875,8 @@ def _main_core(emit_ref: List[Any]) -> int:
         "--codex-mode",
         choices=["local", "remote"],
         default="remote" if sys.platform == "darwin" else "local",
-        help="Where Codex turns execute: defaults to 'local' when running on gpu-controller (Linux server), "
-             "or 'remote' (delegated to gpu-controller via codex-remote) when invoked from macOS.",
+        help="Where Codex turns execute: defaults to 'local' when running on gpu-ctrl (Linux server), "
+             "or 'remote' (delegated to gpu-ctrl via codex-remote) when invoked from macOS.",
     )
     p.add_argument("--model", default=DEFAULT_MODEL)
     routing = p.add_mutually_exclusive_group(required=True)
@@ -1921,6 +1943,9 @@ def _main_core(emit_ref: List[Any]) -> int:
     p.add_argument("--reserve-capacity", type=int, default=None, help="Reserve Pool max capacity (default: 8)")
     p.add_argument("--explore-gpu-reserve", default=None, help="GPUs reserved for new-family exploration: 'auto' or non-negative int")
     p.add_argument("--new-family-cadence", type=int, default=None, help="Max consecutive waves without a fresh mechanism family (default: 4)")
+    p.add_argument("--graduation-min-signals", type=int, default=None, help="Minimum Stage-E positive signals required for graduation (default: 2)")
+    p.add_argument("--max-stage-b-per-lineage", type=int, default=None, help="Max graduated representatives per lineage entering Stage-B (default: 1)")
+    p.add_argument("--max-stage-b-candidates", type=int, default=None, help="Max total graduated lineages entering Stage-B suites (default: 4)")
     p.add_argument("--no-pareto-protection", action="store_true", help="Disable Pareto Protection Gate on Critic KILL")
     p.add_argument("--no-batch-fill", action="store_true", help="Disable multi-GPU same-wave batch-fill scheduling guidance")
     args = p.parse_args()
@@ -2012,8 +2037,17 @@ def _main_core(emit_ref: List[Any]) -> int:
     log_line("Research mode={} | confirmed history entries={}".format(research_mode, len(spec.get("mode_history", []))))
     sched_cfg = policy.resolve_scheduling_config(spec, daemon_args=args, meta=mission_meta)
     spec_sched_save = {k: v for k, v in sched_cfg.items() if k != "explore_gpu_reserve_effective"}
-    if not (args.dry_run or args.final_review_only) and spec.get("scheduling") != spec_sched_save:
+    spec_dirty = False
+    if spec.get("scheduling") != spec_sched_save:
         spec["scheduling"] = spec_sched_save
+        spec_dirty = True
+    for s_key in ("stage_b_suites", "stage_c_blind_suites"):
+        if s_key in mission_meta:
+            norm_list = [e["raw"] for e in policy.parse_suite_entries(mission_meta.get(s_key))]
+            if spec.get(s_key) != norm_list:
+                spec[s_key] = norm_list
+                spec_dirty = True
+    if not (args.dry_run or args.final_review_only) and spec_dirty:
         bridge.write_json_atomic(paths["spec"], spec)
     # Require explicit GitHub repo confirmation whenever --sync-github is enabled
     effective_gh_repo = (args.github_repo or spec.get("github_repo") or "").strip()
@@ -2293,7 +2327,7 @@ def _main_core(emit_ref: List[Any]) -> int:
             state["completed_wave_runs"],
             dest_override=review_dest,
             mission_digest=build_mission_digest(bridge, paths),
-            summary_text=format_summary_text(bridge, spec, final_tree, runtime=state, show_reserve=True, journal_tail_lines=25),
+            summary_text=format_summary_text(bridge, spec, final_tree, runtime=state, show_reserve=True, journal_tail_lines=25, max_gpus=args.max_gpus),
         )
         if rc == 0:
             log_line("Final simulated multi-reviewer report saved on NAS: {}".format(final_path))
@@ -2763,6 +2797,10 @@ def _main_core(emit_ref: List[Any]) -> int:
                 for nid in ingested_node_ids
             )
         )
+        pre_critic_sched = policy.analyze_scheduling_state(
+            tree, spec, next_wave, max_gpus=args.max_gpus, sched_cfg=sched_cfg
+        )
+        grad_ready = pre_critic_sched.get("graduation_ready") or []
         if baseline_fast_track and not args.dry_run:
             auto_rev = auto_record_baseline_review(bridge, paths, spec, tree, next_wave, ingested_node_ids[0])
             log_line(
@@ -2774,27 +2812,28 @@ def _main_core(emit_ref: List[Any]) -> int:
             rt_post_base["completed_wave_runs"] = []
             bridge.write_json_atomic(paths["runtime"], rt_post_base)
             tree = bridge.read_json(paths["tree"])
-        elif (completed_runs or has_unreviewed_result) and not (already_reviewed_wave and not completed_runs):
+        elif (completed_runs or has_unreviewed_result or bool(grad_ready)) and not (already_reviewed_wave and not completed_runs):
             previous_reviews = len(tree.get("reviews", []))
-            c_stage = choose_critic_stage(tree, ingested_node_ids, completed_runs) if args.profile else "critic"
+            c_stage = (
+                choose_critic_stage(tree, ingested_node_ids, completed_runs, graduation_ready=grad_ready)
+                if args.profile
+                else "critic"
+            )
             summary_for_critic = format_summary_text(
                 bridge, spec, tree, runtime=runtime, show_reserve=False, journal_tail_lines=8, focus_ids=ingested_node_ids, max_gpus=args.max_gpus
             )
             log_line(
-                "Launching isolated single CRITIC turn (Wave {:03d}, stage={}, completed_runs={})...".format(
-                    next_wave, c_stage, [r.get("run_id") for r in completed_runs]
+                "Launching isolated single CRITIC turn (Wave {:03d}, stage={}, completed_runs={}, grad_ready={})...".format(
+                    next_wave, c_stage, [r.get("run_id") for r in completed_runs], [g.get("node_id") for g in grad_ready]
                 )
             )
             evidence = project_evidence(tree, spec)
-            critic_sched = policy.analyze_scheduling_state(
-                tree, spec, next_wave, max_gpus=args.max_gpus, sched_cfg=sched_cfg
-            )
             summary_for_critic += planner.brief(
                 dict(
                     memory=planner.memory(tree, next_wave, []),
                     project=evidence,
                     budget=budget(),
-                    scheduling=critic_sched,
+                    scheduling=pre_critic_sched,
                 ),
                 critic=True,
             )
@@ -2812,6 +2851,9 @@ def _main_core(emit_ref: List[Any]) -> int:
                 max_gpus=args.max_gpus,
                 sched_cfg=sched_cfg,
                 research_mode=research_mode,
+                graduation_ready=grad_ready,
+                stage_b_suites=spec.get("stage_b_suites") or [],
+                stage_c_blind_suites=spec.get("stage_c_blind_suites") or [],
             )
             rc, out, err = turn(c_stage, "critic", next_wave, critic_prompt)
             if rc != 0:

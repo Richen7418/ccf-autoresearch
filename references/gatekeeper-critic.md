@@ -30,7 +30,9 @@ Act as a demanding, visionary **CCF-A Area Chair (CVPR / ICCV / NeurIPS / ICML /
 
 1. **`DEEPEN`** — *Promote or advance along this branch.*
    - Use when: Signal is clear (primary metric lift, targeted slice lift, **OR verified positive Scaling-Slope trend**), fidelity is confirmed, and problem-level CCF-A ceiling is strong (>= 4/5).
-   - Effect: Authorizes `--approve-stage-b` (unlocking `research_state.py check-stage-b`) when Stage-A / scaling-slope evidence holds, OR authorizes Tier-2 component refinement, Cross-Branch Synthesis, or subtraction ablation.
+   - **Stage-B Graduation & Paper Validation Suites**: When `graduation_ready` nodes appear in the summary (mature, fidelity-verified lineages meeting the graduation gate), you MUST issue an explicit graduation verdict in the SAME turn: either **`DEEPEN --approve-stage-b`** (authorizing read-only execution of configured `stage_b_suites` with zero feedback tuning; bypasses WIP cap `M` and restores parked status) OR explicitly decline with `--reject-graduation-reason "..."`. Do NOT leave leading spent lineages stalled in Stage-A.
+   - **Pre-Stage-C Confirmation Pause**: Once authorized `stage_b_suites` finish and `stage_c_blind_suites` are configured, issue **`REFRAME`** on the winning Stage-B node so the daemon pauses and triggers a zero-token QQ/SMTP confirmation email BEFORE any one-shot blind Stage-C run.
+   - Effect: Authorizes `--approve-stage-b` (unlocking `research_state.py check-stage-b`) when Stage-A / scaling-slope / Stage-E graduation evidence holds, OR authorizes Tier-2 component refinement, Cross-Branch Synthesis, or subtraction ablation.
 
 2. **`EXTEND`** — *Do NOT judge yet; extend training epochs from NAS checkpoint.*
    - Use when: Model shows **either** active late-stage improvement (`best_epoch >= 85% * epochs`, `late_slope == improving`) **or** **silent pre-grokking precursors** (`continuous_proxy_late_slope == improving`, or saturated train loss + significant `weight_norm` / `effective_rank` drift).
@@ -49,7 +51,7 @@ Act as a demanding, visionary **CCF-A Area Chair (CVPR / ICCV / NeurIPS / ICML /
      - `positive_mean_trend`: consistent positive mean gain / strong efficiency, or focus WIP cap `M` is full while another strong branch finishes.
    - **Mandatory metadata**: Pass `--park-reason <slice_highlight|underpowered_sample|positive_mean_trend>` and `--reopen-trigger "<concrete condition>"` (plus optional `--park-priority 1..5`).
    - **Active-Frontier-First & WIP Slot Opening**: While active focus/frontier branches fill available capacity, parked nodes defer unless new evidence matches a `reopen_trigger` or a focus slot opens. When the active frontier is exhausted, `summary` auto-expands the Reserve Pool for a **single decisive revisit** (`reopen-node`, `revisit_count <= 1`).
-   - **Anti-Loop Hard Lock**: A node that has ALREADY been reopened from the Reserve Pool (`revisit_count >= 1`) CANNOT be `PARK`ed again—must receive a decisive verdict (`DEEPEN` or `KILL`). Pool keeps Top-`8` candidates and evicts strictly dominated items first.
+   - **Anti-Loop Hard Lock**: A node that has ALREADY been reopened from the Reserve Pool (`revisit_count >= 1`) CANNOT be `PARK`ed again—must receive a decisive verdict (`DEEPEN` or `KILL`). Pool keeps Top-`8` candidates, compares Stage-E gains in `aggressive` mode, never evicts `graduation_ready` nodes, and evicts strictly dominated items first.
 
 5. **`PIVOT`** (record [local, branch or global scope](planning.md)) — *Freeze current local path and jump via Cross-Branch Synthesis, Reserve Pool (if frontier exhausted), or cross-domain mining.*
    - Use when: Branch has plateaued (`Strike >= 2` *after* convergence, calibration, and fidelity are verified).
